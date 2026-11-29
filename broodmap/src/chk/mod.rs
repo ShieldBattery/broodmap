@@ -196,6 +196,11 @@ impl Chk {
     }
 
     /// Returns the validated chunk index gathered while constructing this CHK.
+    ///
+    /// This is not a list of every chunk header in the file. Chunks shorter than their type's
+    /// minimum size are left out, as are empty chunks with a tag this crate has no handling for:
+    /// BW ignores those, they hold no data, and a zeroed-out region of a protected map reads as
+    /// thousands of them.
     pub fn chunks(&self) -> &ChunkMap {
         &self.chunks
     }
@@ -454,6 +459,29 @@ fn gather_chunk_map(data: &[u8], limits: &ResourceLimits) -> Result<ChunkMap, Ch
         if length >= 0 {
             let chunk_type: ChunkType = tag.into();
             let length = (length as usize).min(data.len() - offset);
+
+            if length == 0 && matches!(chunk_type, ChunkType::Custom(_)) {
+                // Intentionally not indexed: an empty chunk with a tag we have no handling for.
+                // BW skips any tag it doesn't recognize, so these never affect how a map loads,
+                // and with no data there is nothing for a caller to read out of them either.
+                //
+                // They are common, though: 8 zero bytes read as an empty chunk tagged
+                // `\0\0\0\0`, so a protector that zeroes editor-only sections in place (header
+                // and all) turns each one into a long run of them. A 256x256 `TILE` section alone
+                // becomes 16,385. Indexing those would cost an allocation per map and count them
+                // against `max_chk_chunks_per_tag` for no benefit.
+                //
+                // This means `Chk::chunks()` does not list every header in the file. Empty chunks
+                // with a known tag are still indexed, since e.g. an empty last chunk replaces
+                // earlier ones for `FullOverwrite` types, as are unknown chunks that have data.
+                //
+                // Skipping the `by_offset` entry as well is safe: if a jump chunk brings us back
+                // here, re-reading the header advances by the same 8 bytes the entry would have.
+                // The visit is still counted towards `max_chk_chunks` above, which is what bounds
+                // the work a file can demand by jumping back over a run of these.
+                continue;
+            }
+
             let min_size = chunk_type.min_size().unwrap_or(length);
             let max_size = chunk_type.max_size().unwrap_or(length);
 
@@ -1314,13 +1342,97 @@ mod tests {
     }
 
     #[test]
-    fn default_limits_accept_many_padding_chunks_for_one_tag() {
-        // A released map (Tribe Control 1.4) pads its CHK with 16,396 mostly empty chunks under an
-        // all-zero tag.
-        let data = chunk(*b"\0\0\0\0", &[]).repeat(16 * 1024 + 12);
+    fn zeroed_section_is_not_indexed() {
+        // A released map (Tribe Control 1.4) was run through a protector that zeroes editor-only
+        // sections in place, header included. Its 256x256 `TILE` section reads as 16,385 empty
+        // chunks tagged `\0\0\0\0`, one more than the per-tag limit used to allow.
+        let zeroed_tile = vec![0u8; 8 + 256 * 256 * 2];
+        let data = [chunk(*b"IVER", &[]), zeroed_tile, chunk(*b"MASK", b"abc")].concat();
+        let limits = ResourceLimits {
+            max_chk_chunks_per_tag: 1,
+            ..ResourceLimits::default()
+        };
 
-        let sections = gather_chunk_map(&data, &ResourceLimits::default()).unwrap();
-        assert_eq!(sections[b"\0\0\0\0"].len(), 16 * 1024 + 12);
+        let sections = assert_ok!(gather_chunk_map(&data, &limits));
+        assert!(!sections.contains_key(b"\0\0\0\0"));
+        // Empty chunks with a known tag are still indexed, as is whatever follows the zeroes.
+        assert_eq!(sections[b"IVER"].len(), 1);
+        assert_eq!(
+            read_chunk_data(&data, &sections, ChunkType::MASK).as_deref(),
+            Some(&b"abc"[..])
+        );
+    }
+
+    #[test]
+    fn unknown_chunks_with_data_are_indexed() {
+        let data = [
+            chunk(*b"\0\0\0\0", &[]),
+            chunk(*b"\0\0\0\0", b"a"),
+            chunk(*b"WHAT", &[]),
+            chunk(*b"WHAT", b"bc"),
+        ]
+        .concat();
+
+        let sections = assert_ok!(gather_chunk_map(&data, &ResourceLimits::default()));
+        assert_eq!(
+            sections[b"\0\0\0\0"].as_slice(),
+            [ChkChunk {
+                offset: 16,
+                length: 1
+            }]
+        );
+        assert_eq!(
+            sections[b"WHAT"].as_slice(),
+            [ChkChunk {
+                offset: 33,
+                length: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn skipped_empty_chunks_count_as_visits() {
+        let data = chunk(*b"\0\0\0\0", &[]).repeat(3);
+        let limits = ResourceLimits {
+            max_chk_chunks: 2,
+            ..ResourceLimits::trusted()
+        };
+
+        let error = gather_chunk_map(&data, &limits).unwrap_err();
+        assert!(matches!(
+            error,
+            ChkError::ResourceLimit(ResourceLimitError::Exceeded {
+                resource: Resource::ChkChunks,
+                observed: 3,
+                limit: 2,
+            })
+        ));
+    }
+
+    #[test]
+    fn jumping_back_over_skipped_empty_chunks_terminates() {
+        // Two empty unknown chunks, then a jump back to the start. They have no `by_offset` entry,
+        // so the second pass re-reads them and then steps over the (already seen) jump chunk.
+        let mut data = chunk(*b"\0\0\0\0", &[]).repeat(2);
+        data.extend_from_slice(b"JUMP");
+        data.extend_from_slice(&(-24i32).to_le_bytes());
+        data.extend(chunk(*b"MASK", b"abc"));
+
+        let sections = assert_ok!(gather_chunk_map(&data, &ResourceLimits::default()));
+        assert_eq!(sections.len(), 1);
+        assert_eq!(
+            read_chunk_data(&data, &sections, ChunkType::MASK).as_deref(),
+            Some(&b"abc"[..])
+        );
+    }
+
+    #[test]
+    fn default_limits_accept_as_many_chunks_for_one_tag_as_in_total() {
+        let limits = ResourceLimits::default();
+        let data = chunk(*b"WHAT", b"a").repeat(limits.max_chk_chunks);
+
+        let sections = assert_ok!(gather_chunk_map(&data, &limits));
+        assert_eq!(sections[b"WHAT"].len(), limits.max_chk_chunks);
     }
 
     #[test]
