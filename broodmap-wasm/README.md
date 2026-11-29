@@ -10,8 +10,8 @@ previews, zero-asset minimaps, and render-plan JSON synchronously from memory.
 `summarizeMapJson(mapBytes, options?)` reads a map's scenario facts without rendering anything or
 needing game assets, for listing and filtering map files cheaply. `options` is optional
 `MapLimitOptions` JSON overriding broodmap's default resource limits (`maxMapBytes`,
-`maxMpqFileBytes`, `maxChkBytes`, `maxMergedChunkBytes`), for callers that accept larger maps;
-`new MapRenderer(mapBytes, options?)` takes the same options. It returns `MapSummary` JSON (both
+`maxMpqFileBytes`, `maxChkBytes`, `maxChkRetainedBytes`, `maxMergedChunkBytes`), for callers that
+accept larger maps; `new MapRenderer(mapBytes, options?)` takes the same options. It returns `MapSummary` JSON (both
 types are in the package's TypeScript declarations):
 
 | Field | Meaning |

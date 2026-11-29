@@ -37,6 +37,7 @@ broodmap/               Core library
     mpq.rs              MPQ archive parsing
     chk/
       mod.rs            CHK file parsing, Chk struct, lazy field accessors
+      parser.rs         ChkParser: push parser that streams a CHK, keeping only indexed chunks
       chunk_type.rs     Chunk type definitions (VCOD, DIM, MTXM, etc.)
       dimensions.rs     Map width/height
       terrain.rs        Terrain tile data with creep flags
@@ -55,6 +56,7 @@ broodmap/               Core library
 ## Architecture notes
 
 - **Entry point:** `extract_chk_from_map(map_bytes, locale, str_encoding)` returns `(Chk, Mpq)`
+- **Streaming:** The CHK is fed to `ChkParser` as it decompresses out of the MPQ; a `Chk` keeps only the data of the chunks it indexes. Backward jump chunks (`ChkError::NeedsRandomAccess`) fall back to reading it whole and walking it with `gather_chunk_map`, the reference implementation the parser is tested against
 - **Lazy parsing:** Header/chunks are gathered eagerly, but terrain, units, strings, etc. are parsed on first access via `OnceLock`
 - **Multi-encoding:** Supports Latin, Korean (EUC-KR), and UTF-8 string encodings with automatic detection
 - **Parser combinators:** Uses `nom` for all binary parsing

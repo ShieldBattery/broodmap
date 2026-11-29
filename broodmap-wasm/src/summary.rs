@@ -50,6 +50,7 @@ export interface MapLimitOptions {
     maxMapBytes?: number;
     maxMpqFileBytes?: number;
     maxChkBytes?: number;
+    maxChkRetainedBytes?: number;
     maxMergedChunkBytes?: number;
 }
 "#;
@@ -235,6 +236,7 @@ mod tests {
     fn options_set_resource_limits() {
         assert!(summarize_map_json(LT, Some("{}".into())).is_ok());
         assert!(summarize_map_json(LT, Some(r#"{"maxChkBytes":16}"#.into())).is_err());
+        assert!(summarize_map_json(LT, Some(r#"{"maxChkRetainedBytes":16}"#.into())).is_err());
         assert!(summarize_map_json(LT, Some(r#"{"maxChkByte":16}"#.into())).is_err());
     }
 

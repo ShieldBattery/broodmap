@@ -18,6 +18,9 @@ pub struct ResourceLimits {
     /// Maximum number of entries materialized for either MPQ metadata table.
     pub max_mpq_table_entries: usize,
     /// Maximum declared and extracted size of one file in an MPQ archive.
+    ///
+    /// The CHK that [`crate::extract_chk_from_map_with_limits`] streams out of a map is bounded by
+    /// `max_chk_bytes` instead (and by `max_chk_retained_bytes` too, when it has to be read whole).
     pub max_mpq_file_bytes: usize,
     /// Maximum expansion ratio of an MPQ sector (default: 500).
     ///
@@ -30,8 +33,18 @@ pub struct ResourceLimits {
     pub max_mpq_compression_ratio: usize,
     /// Maximum number of sectors used to represent one MPQ file.
     pub max_mpq_file_sectors: usize,
-    /// Maximum size of raw CHK data passed to [`crate::Chk::from_bytes`].
+    /// Maximum amount of CHK data processed: the bytes streamed through a [`crate::ChkParser`]
+    /// (including any it was told to skip), or passed to [`crate::Chk::from_bytes_with_limits`].
+    ///
+    /// This bounds work, not memory: a parsed CHK only keeps the chunks it uses, which
+    /// `max_chk_retained_bytes` bounds.
     pub max_chk_bytes: usize,
+    /// Maximum number of chunk data bytes a parsed [`crate::Chk`] keeps in memory.
+    ///
+    /// A CHK parsed as a stream keeps only the data of the chunks it indexes. One whose jump
+    /// chunks point backwards can't be parsed as a stream, so it is read and kept whole, and all
+    /// of it counts against this.
+    pub max_chk_retained_bytes: usize,
     /// Maximum number of CHK headers visited, including jump chunks.
     pub max_chk_chunks: usize,
     /// Maximum retained chunks sharing one tag.
@@ -40,7 +53,8 @@ pub struct ResourceLimits {
     ///
     /// This only applies where a merge allocates: several chunks of a type whose chunks append to
     /// or partially overwrite each other. A tag's only chunk, or the last one of a type where
-    /// later chunks replace earlier ones, is read in place and bounded by `max_chk_bytes` alone.
+    /// later chunks replace earlier ones, is read in place and bounded by `max_chk_retained_bytes`
+    /// alone.
     pub max_merged_chunk_bytes: usize,
 }
 
@@ -65,6 +79,7 @@ impl ResourceLimits {
             max_mpq_compression_ratio: usize::MAX,
             max_mpq_file_sectors: usize::MAX,
             max_chk_bytes: usize::MAX,
+            max_chk_retained_bytes: usize::MAX,
             max_chk_chunks: usize::MAX,
             max_chk_chunks_per_tag: usize::MAX,
             max_merged_chunk_bytes: usize::MAX,
@@ -73,10 +88,12 @@ impl ResourceLimits {
 }
 
 impl Default for ResourceLimits {
-    /// The file and CHK sizes leave room for the CHKs of real EUD maps: one 5 MB `.scx` the game
-    /// loads has a 127.5 MB CHK, nearly all of it the EUD payload in one `STRx` chunk. A parsed
-    /// [`crate::Chk`] holds the whole CHK in memory, so `max_chk_bytes` is roughly what one parse
-    /// can cost, plus up to `max_merged_chunk_bytes` for each kind of chunk that has to be merged.
+    /// The CHK limits leave room for real EUD maps: one 5 MB `.scx` the game loads has a 127.5 MB
+    /// CHK, nearly all of it the EUD payload in one `STRx` chunk. A CHK is parsed as it streams out
+    /// of the archive, so `max_chk_bytes` bounds how much work a parse can take, while memory is
+    /// bounded by `max_chk_retained_bytes` (what the parsed [`crate::Chk`] keeps), plus up to
+    /// `max_merged_chunk_bytes` for each kind of chunk that has to be merged.
+    /// `max_mpq_file_bytes` bounds files read whole out of the archive.
     fn default() -> Self {
         Self {
             max_map_bytes: 256 * MIB,
@@ -84,7 +101,8 @@ impl Default for ResourceLimits {
             max_mpq_file_bytes: 192 * MIB,
             max_mpq_compression_ratio: 500,
             max_mpq_file_sectors: 128 * 1024,
-            max_chk_bytes: 192 * MIB,
+            max_chk_bytes: 512 * MIB,
+            max_chk_retained_bytes: 192 * MIB,
             max_chk_chunks: 64 * 1024,
             max_chk_chunks_per_tag: 64 * 1024,
             max_merged_chunk_bytes: 64 * MIB,
@@ -104,6 +122,7 @@ pub enum Resource {
     MpqSectorOutput,
     MpqSectorExpansion,
     ChkBytes,
+    ChkRetainedBytes,
     ChkChunks,
     ChkChunksPerTag,
     MergedChunkBytes,
@@ -120,6 +139,7 @@ impl Display for Resource {
             Self::MpqSectorOutput => "MPQ sector output",
             Self::MpqSectorExpansion => "MPQ sector expansion bytes",
             Self::ChkBytes => "CHK bytes",
+            Self::ChkRetainedBytes => "retained CHK bytes",
             Self::ChkChunks => "CHK chunks",
             Self::ChkChunksPerTag => "CHK chunks per tag",
             Self::MergedChunkBytes => "merged CHK bytes",

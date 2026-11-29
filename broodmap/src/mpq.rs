@@ -548,9 +548,13 @@ impl<F: FnMut(&[u8])> FileSink for Pieces<F> {
 
 /// Decompresses a file sector using the algorithms it specifies. Sectors specify a mask of the
 /// algorithms that were applied to them with the first byte of their data.
+///
+/// `max_output` bounds the final stage's output, which goes straight to `output`;
+/// `max_intermediate` bounds each earlier stage's, which is collected in memory.
 fn decompress_sector_into(
     data: &[u8],
     max_output: usize,
+    max_intermediate: usize,
     max_append: usize,
     max_expansion: usize,
     output: &mut dyn FileSink,
@@ -576,12 +580,14 @@ fn decompress_sector_into(
 
     let mut input = Cow::from(&data[1..]);
     for &compression in intermediate {
-        // Each intermediate result is bounded by the same per-sector ceiling as the final output
+        // Each intermediate result is bounded by the per-sector ceiling, like the final output,
+        // and by what may be held in memory
+        let max_intermediate = max_intermediate.min(max_output);
         let mut next = Vec::new();
         decompress_with(
             compression,
             input.as_ref(),
-            &mut SectorOutput::new(max_output, max_output, max_expansion, &mut next),
+            &mut SectorOutput::new(max_intermediate, max_intermediate, max_expansion, &mut next),
         )?;
         input = Cow::from(next);
     }
@@ -757,6 +763,7 @@ fn decompress_sector(data: &[u8], max_output: usize) -> Result<Vec<u8>, MpqError
     let mut result = Vec::new();
     decompress_sector_into(
         data,
+        max_output,
         max_output,
         max_output,
         ResourceLimits::default().mpq_sector_expansion_limit(data.len()),
@@ -966,7 +973,18 @@ impl<'a> Mpq<'a> {
     ///
     /// This holds the entire file in memory; [Mpq::open_file] can stream it instead.
     pub fn read_file(&self, path: &str, locale: Option<u16>) -> Result<Vec<u8>, MpqError> {
-        let mut file = self.open_file(path, locale)?;
+        self.read_file_with_size_cap(path, locale, self.file_size_cap())
+    }
+
+    /// [Mpq::read_file], with `size_cap` in place of [ResourceLimits::max_mpq_file_bytes] (see
+    /// [Mpq::open_file_with_size_cap]).
+    pub(crate) fn read_file_with_size_cap(
+        &self,
+        path: &str,
+        locale: Option<u16>,
+        size_cap: SizeCap,
+    ) -> Result<Vec<u8>, MpqError> {
+        let mut file = self.open_file_with_size_cap(path, locale, size_cap)?;
         let mut result = Vec::new();
         while file.read_sector_into(&mut result)? {}
         Ok(result)
@@ -979,6 +997,35 @@ impl<'a> Mpq<'a> {
     /// path, its hash and block table entries, its declared size against
     /// [ResourceLimits::max_mpq_file_bytes], its offset, and its sector offset table.
     pub fn open_file(&self, path: &str, locale: Option<u16>) -> Result<MpqFile<'a>, MpqError> {
+        self.open_file_with_size_cap(path, locale, self.file_size_cap())
+    }
+
+    fn file_size_cap(&self) -> SizeCap {
+        SizeCap {
+            limit: self.limits.max_mpq_file_bytes,
+            resource: Resource::MpqFileBytes,
+        }
+    }
+
+    /// [Mpq::open_file], bounding the file by `size_cap` in place of
+    /// [ResourceLimits::max_mpq_file_bytes]. That limit is a memory bound for files read whole;
+    /// a file streamed through something that doesn't keep it (the CHK, through a
+    /// [crate::ChkParser]) is bounded by how much that consumer may process instead.
+    ///
+    /// `size_cap` replaces `max_mpq_file_bytes` everywhere it stands for the size of the file:
+    /// the declared size, each sector's stored size (a sector can't hold more than its file may),
+    /// the length of the output including compatibility padding, and the output of each sector's
+    /// final decompression stage, which goes straight to the reader. A sector compressed several
+    /// times has its earlier stages collected in memory before the next one runs, so those stay
+    /// within `max_mpq_file_bytes` as well.
+    ///
+    /// Exceeding `size_cap` is reported as its `resource`, so that errors name the limit to raise.
+    pub(crate) fn open_file_with_size_cap(
+        &self,
+        path: &str,
+        locale: Option<u16>,
+        size_cap: SizeCap,
+    ) -> Result<MpqFile<'a>, MpqError> {
         if path
             .chars()
             .any(|character| u32::from(character) > u8::MAX.into())
@@ -998,11 +1045,7 @@ impl<'a> Mpq<'a> {
         {
             return Err(MpqError::FileNotFound);
         }
-        ensure_within(
-            Resource::MpqFileBytes,
-            block.size as usize,
-            self.limits.max_mpq_file_bytes,
-        )?;
+        ensure_within(size_cap.resource, block.size as usize, size_cap.limit)?;
 
         let offset = block
             .absolute_offset(&self.header)
@@ -1017,6 +1060,7 @@ impl<'a> Mpq<'a> {
         Ok(MpqFile {
             data: self.data,
             limits: self.limits,
+            size_cap,
             flags: block.flags,
             offset,
             encryption_key,
@@ -1167,6 +1211,14 @@ impl<'a> Mpq<'a> {
     }
 }
 
+/// The most a file opened with [Mpq::open_file_with_size_cap] may hold, and the resource whose
+/// limit that is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SizeCap {
+    pub(crate) limit: usize,
+    pub(crate) resource: Resource,
+}
+
 /// How a sector's stored bytes turn into file data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SectorCodec {
@@ -1204,6 +1256,9 @@ struct NextSector {
 pub struct MpqFile<'a> {
     data: &'a [u8],
     limits: ResourceLimits,
+    /// What bounds the file's size: [ResourceLimits::max_mpq_file_bytes], unless it was opened
+    /// through [Mpq::open_file_with_size_cap].
+    size_cap: SizeCap,
     flags: MpqBlockFlags,
     /// Absolute offset of the file's data in the archive.
     offset: usize,
@@ -1328,11 +1383,7 @@ impl MpqFile<'_> {
         // The sector table was validated as non-decreasing, but the difference between two
         // entries can still exceed i32::MAX, so it has to be computed as an i64
         let cur_sector_size = (next_sector_offset as i64 - sector_offset as i64) as usize;
-        ensure_within(
-            Resource::MpqFileBytes,
-            cur_sector_size,
-            self.limits.max_mpq_file_bytes,
-        )?;
+        ensure_within(self.size_cap.resource, cur_sector_size, self.size_cap.limit)?;
         // Convert to an absolute offset in the data
         let start = if sector_offset >= 0 {
             self.offset.saturating_add(sector_offset as usize)
@@ -1427,15 +1478,11 @@ impl MpqFile<'_> {
         let new_len = file_len
             .checked_add(padding)
             .ok_or(ResourceLimitError::Exceeded {
-                resource: Resource::MpqFileBytes,
+                resource: self.size_cap.resource,
                 observed: usize::MAX,
-                limit: self.limits.max_mpq_file_bytes,
+                limit: self.size_cap.limit,
             })?;
-        ensure_within(
-            Resource::MpqFileBytes,
-            new_len,
-            self.limits.max_mpq_file_bytes,
-        )?;
+        ensure_within(self.size_cap.resource, new_len, self.size_cap.limit)?;
         Ok(padding)
     }
 
@@ -1459,7 +1506,10 @@ impl MpqFile<'_> {
         // including the final sector; the final output is truncated to the file's declared length
         // through `bytes_left`. Keep that compatibility while still applying the file-wide
         // ceiling.
-        let expected_output = self.sector_size.min(self.limits.max_mpq_file_bytes);
+        let expected_output = self.sector_size.min(self.size_cap.limit);
+        // Intermediate stages are collected in memory, so they stay within the bound on collected
+        // file data even when the file itself is allowed to be larger
+        let max_intermediate = expected_output.min(self.limits.max_mpq_file_bytes);
 
         if let Some(key) = self.encryption_key {
             let mut d = Decrypter::from_key_value(key.wrapping_add(next.index as u32));
@@ -1469,6 +1519,7 @@ impl MpqFile<'_> {
             SectorCodec::Compressed => decompress_sector_into(
                 sector.as_ref(),
                 expected_output,
+                max_intermediate,
                 bytes_left,
                 next.max_expansion,
                 sink,
@@ -1538,7 +1589,7 @@ impl Read for MpqFile<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use assert_ok::assert_ok;
     use rstest::rstest;
@@ -2073,6 +2124,11 @@ mod tests {
         sector
     }
 
+    /// A sector holding `data` compressed with zlib.
+    pub(crate) fn zlib_sector(data: &[u8]) -> Vec<u8> {
+        sector(COMPRESSION_ZLIB, &zlib(data))
+    }
+
     fn sample_data(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i * 7 % 23) as u8 + b'A').collect()
     }
@@ -2160,6 +2216,7 @@ mod tests {
         let mut output = Vec::new();
         let decompressed_len = assert_ok!(decompress_sector_into(
             &sector(COMPRESSION_ZLIB, &zlib(&data)),
+            4096,
             4096,
             100,
             usize::MAX,
@@ -2392,7 +2449,7 @@ mod tests {
     ) {
         let mut output = Vec::new();
         assert_expansion_limit(
-            decompress_sector_into(&sector(mask, &encoded), 16384, 1, 4096, &mut output),
+            decompress_sector_into(&sector(mask, &encoded), 16384, 16384, 1, 4096, &mut output),
             4096,
         );
         assert!(output.len() <= 1);
@@ -2712,7 +2769,7 @@ mod tests {
         assert_eq!(file.position(), expected.len());
     }
 
-    fn single_file_mpq(
+    pub(crate) fn single_file_mpq(
         data: &[u8],
         flags: MpqBlockFlags,
         sector_size_shift: u16,
@@ -2747,7 +2804,7 @@ mod tests {
     }
 
     /// Lays out a compressed file's data: its sector offset table, then `sectors` as stored.
-    fn sectored_file(sectors: &[Vec<u8>]) -> Vec<u8> {
+    pub(crate) fn sectored_file(sectors: &[Vec<u8>]) -> Vec<u8> {
         let mut offset = (sectors.len() as u32 + 1) * 4;
         let mut data = offset.to_le_bytes().to_vec();
         for sector in sectors {

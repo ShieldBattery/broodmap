@@ -150,6 +150,7 @@ struct LimitOptions {
     max_map_bytes: Option<usize>,
     max_mpq_file_bytes: Option<usize>,
     max_chk_bytes: Option<usize>,
+    max_chk_retained_bytes: Option<usize>,
     max_merged_chunk_bytes: Option<usize>,
 }
 
@@ -171,6 +172,9 @@ impl LimitOptions {
         }
         if let Some(bytes) = self.max_chk_bytes {
             limits.max_chk_bytes = bytes;
+        }
+        if let Some(bytes) = self.max_chk_retained_bytes {
+            limits.max_chk_retained_bytes = bytes;
         }
         if let Some(bytes) = self.max_merged_chunk_bytes {
             limits.max_merged_chunk_bytes = bytes;
@@ -601,14 +605,12 @@ mod tests {
     fn parse_errors_name_the_exceeded_limit() {
         let error = MapRenderer::new(
             include_bytes!("../../broodmap/assets/lt.scm"),
-            Some(r#"{"maxMpqFileBytes":16}"#.into()),
+            Some(r#"{"maxChkBytes":16}"#.into()),
         )
         .err()
         .unwrap();
         assert!(
-            error.starts_with(
-                "failed to parse map: Failed to read MPQ: MPQ file bytes limit exceeded"
-            ),
+            error.starts_with("failed to parse map: Failed to read MPQ: CHK bytes limit exceeded"),
             "{error}"
         );
     }

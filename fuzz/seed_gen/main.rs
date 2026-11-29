@@ -94,8 +94,12 @@ fn main() {
         let bytes = fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
 
         match extract_chk_from_map(&bytes, None, None) {
-            Ok((chk, _mpq)) => {
-                let chk_bytes = chk.data();
+            Ok((_chk, mpq)) => {
+                // A parsed Chk only keeps the chunks it indexes, so the raw CHK comes from the
+                // archive
+                let chk_bytes = &mpq
+                    .read_file(broodmap::CHK_PATH, None)
+                    .unwrap_or_else(|e| panic!("re-read CHK for {name}: {e}"));
                 if chk_bytes.len() as u64 > MAX_SEED_SIZE {
                     println!(
                         "skipping {name} for chk_parse: extracted CHK is {} bytes, exceeds {} byte cap",

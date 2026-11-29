@@ -47,6 +47,7 @@ pub mod chunk_type;
 pub mod dimensions;
 pub mod forces;
 pub mod format_version;
+mod parser;
 pub mod placed_units;
 pub mod player_colors;
 pub mod players;
@@ -58,12 +59,24 @@ pub mod tileset;
 pub mod triggers;
 pub mod unit_settings;
 
+pub use parser::ChkParser;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ChkChunk {
-    /// The offset of the data for this chunk (*not* the chunk header).
+    /// The offset of the data for this chunk (*not* the chunk header) in the CHK file.
     pub offset: usize,
     /// The length of the data for this chunk (not including the chunk header).
     pub length: usize,
+    /// Where the data for this chunk starts in its [Chk]'s store: `offset` when the store is the
+    /// whole CHK, or a position in the packed chunk data a [ChkParser] keeps.
+    store_offset: usize,
+}
+
+impl ChkChunk {
+    /// The range of this chunk's data in its [Chk]'s store.
+    fn store_range(&self) -> Range<usize> {
+        self.store_offset..self.store_offset.saturating_add(self.length)
+    }
 }
 
 #[derive(Error, Debug)]
@@ -80,14 +93,24 @@ pub enum ChkError {
     InvalidTileset(TilesetError),
     #[error("Missing required chunk: {0}")]
     MissingRequiredChunk(ChunkType),
+    /// A [ChkParser] reached a jump chunk that moves the read position backwards, which a stream
+    /// can't follow. The CHK has to be parsed from a buffer holding all of it instead, e.g. with
+    /// [Chk::from_bytes].
+    #[error("CHK has a jump chunk that moves backwards, which can't be followed while streaming")]
+    NeedsRandomAccess,
+    /// [ChkParser::skip] was asked to skip more bytes than [ChkParser::skippable] allowed.
+    #[error("tried to skip {requested} CHK bytes when only {skippable} could be skipped")]
+    SkippedTooMuch { requested: usize, skippable: usize },
 }
 
 pub type ChunkMap = HashMap<ChunkTag, SmallVec<[ChkChunk; 1]>>;
 
 #[derive(Debug)]
 pub struct Chk {
-    /// Shared with `raw_strings`, which reads the strings chunk out of it in place.
-    data: Arc<Vec<u8>>,
+    /// The bytes the chunks in `chunks` point into (see [ChkChunk::store_range]): either the whole
+    /// CHK, or the packed data of just the indexed chunks. Shared with `raw_strings`, which reads
+    /// the strings chunk out of it in place.
+    store: Arc<Vec<u8>>,
     desired_encoding: Option<StringEncoding>,
     chunks: ChunkMap,
 
@@ -128,6 +151,11 @@ impl Chk {
     /// Creates a [Chk] from the specified bytes in memory, applying resource limits while
     /// gathering its chunks.
     ///
+    /// The result keeps only the data of the chunks it indexes, the same as a [ChkParser] fed
+    /// these bytes would, and `data` is dropped. A CHK whose jump chunks point backwards (which
+    /// some protected maps use) can't be parsed that way, and keeps `data` whole instead, so for
+    /// those `data` has to fit in [ResourceLimits::max_chk_retained_bytes].
+    ///
     /// If `str_encoding` is [None], the string encoding will be automatically detected from the
     /// contents of the file. Note that this detection is not guaranteed to be correct (but neither
     /// is BW's own detection).
@@ -136,34 +164,78 @@ impl Chk {
         str_encoding: Option<StringEncoding>,
         limits: &ResourceLimits,
     ) -> Result<Self, ChkError> {
+        // Checked up front, as the whole-buffer path does, so a CHK that's too large is reported
+        // as such whichever path it takes and whatever else is wrong with it
         ensure_within(Resource::ChkBytes, data.len(), limits.max_chk_bytes)?;
-        let chunks = gather_chunk_map(&data, limits)?;
-        let data = Arc::new(data);
+        let mut parser = ChkParser::new(str_encoding, limits);
+        match parser.feed(&data) {
+            Ok(()) => {
+                drop(data);
+                parser.finish()
+            }
+            Err(ChkError::NeedsRandomAccess) => {
+                drop(parser);
+                Self::from_whole_buffer_with_limits(data, str_encoding, limits)
+            }
+            Err(e) => Err(e),
+        }
+    }
 
+    /// Creates a [Chk] that keeps all of `data`, walking its chunks with random access. This is
+    /// what [Chk::from_bytes_with_limits] falls back to for a CHK a [ChkParser] can't stream (see
+    /// [ChkError::NeedsRandomAccess]), and the reference implementation the parser is tested
+    /// against.
+    ///
+    /// Not part of the stable API: it's public so the fuzz targets can compare the two paths. Use
+    /// [Chk::from_bytes_with_limits] instead, which gives the same result for every input.
+    #[doc(hidden)]
+    pub fn from_whole_buffer_with_limits(
+        data: Vec<u8>,
+        str_encoding: Option<StringEncoding>,
+        limits: &ResourceLimits,
+    ) -> Result<Self, ChkError> {
+        ensure_within(Resource::ChkBytes, data.len(), limits.max_chk_bytes)?;
+        // The whole CHK stays in memory as the store, so it all counts as retained
+        ensure_within(
+            Resource::ChkRetainedBytes,
+            data.len(),
+            limits.max_chk_retained_bytes,
+        )?;
+        let chunks = gather_chunk_map(&data, limits)?;
+        Self::from_parts(Arc::new(data), chunks, str_encoding)
+    }
+
+    /// Creates a [Chk] from a store and the chunk index pointing into it, reading the chunks that
+    /// are parsed eagerly.
+    fn from_parts(
+        store: Arc<Vec<u8>>,
+        chunks: ChunkMap,
+        str_encoding: Option<StringEncoding>,
+    ) -> Result<Self, ChkError> {
         let format_version = read_format_version(
-            &read_chunk_data(&data, &chunks, ChunkType::VER)
+            &read_chunk_data(&store, &chunks, ChunkType::VER)
                 .ok_or(ChkError::MissingRequiredChunk(ChunkType::VER))?,
         )
         .map_err(ChkError::InvalidFormatVersion)?;
         // `STRx` replaces `STR ` when a map has both.
-        let raw_strings = read_strings_data(&data, &chunks, StringsChunkKind::Extended)
-            .or_else(|| read_strings_data(&data, &chunks, StringsChunkKind::Legacy))
+        let raw_strings = read_strings_data(&store, &chunks, StringsChunkKind::Extended)
+            .or_else(|| read_strings_data(&store, &chunks, StringsChunkKind::Legacy))
             .ok_or(StringsChunkError::NoStringsChunk)
             .and_then(RawStringsChunk::from_data)
             .map_err(ChkError::InvalidStringsChunk)?;
         let dimensions = read_dimensions(
-            &read_chunk_data(&data, &chunks, ChunkType::DIM)
+            &read_chunk_data(&store, &chunks, ChunkType::DIM)
                 .ok_or(ChkError::MissingRequiredChunk(ChunkType::DIM))?,
         )
         .map_err(ChkError::InvalidDimensions)?;
         let tileset = read_tileset(
-            &read_chunk_data(&data, &chunks, ChunkType::ERA)
+            &read_chunk_data(&store, &chunks, ChunkType::ERA)
                 .ok_or(ChkError::MissingRequiredChunk(ChunkType::ERA))?,
         )
         .map_err(ChkError::InvalidTileset)?;
 
         Ok(Chk {
-            data,
+            store,
             desired_encoding: str_encoding,
             chunks,
 
@@ -189,18 +261,16 @@ impl Chk {
         })
     }
 
-    /// Returns the original CHK bytes.
-    pub fn data(&self) -> &[u8] {
-        &self.data
-    }
-
     /// Returns the encoding requested by the caller, or [`None`] when encoding is detected
     /// automatically.
     pub fn desired_encoding(&self) -> Option<StringEncoding> {
         self.desired_encoding
     }
 
-    /// Returns the validated chunk index gathered while constructing this CHK.
+    /// Returns the validated chunk index gathered while constructing this CHK. Each chunk's
+    /// `offset` is the position of its data in the CHK file, and its `length` is how much of that
+    /// data was kept (chunks longer than their type's maximum size are cut off). The data itself
+    /// comes from [Chk::chunk_data].
     ///
     /// This is not a list of every chunk header in the file. Chunks shorter than their type's
     /// minimum size are left out, as are empty chunks with a tag this crate has no handling for:
@@ -208,6 +278,14 @@ impl Chk {
     /// thousands of them.
     pub fn chunks(&self) -> &ChunkMap {
         &self.chunks
+    }
+
+    /// Returns the data for a type of chunk, with BW's rules for repeated chunks applied (see
+    /// [ChunkType::multi_chunk_handling]), or [None] if the CHK has no chunk of that type in
+    /// [Chk::chunks] (or merging them fails to allocate). This is borrowed when one chunk supplies
+    /// all of it, and merged into a new buffer otherwise.
+    pub fn chunk_data(&self, chunk_type: ChunkType) -> Option<Cow<'_, [u8]>> {
+        read_chunk_data(&self.store, &self.chunks, chunk_type)
     }
 
     pub fn strings(&self) -> &StringsChunk {
@@ -218,10 +296,10 @@ impl Chk {
                 let mut used_strings = HashSet::new();
                 used_strings.extend(self.raw_scenario_props().used_string_ids());
                 used_strings.extend(self.raw_force_settings().used_string_ids());
-                if let Some(data) = read_chunk_data(&self.data, &self.chunks, ChunkType::TRIG) {
+                if let Some(data) = self.chunk_data(ChunkType::TRIG) {
                     used_strings.extend(scan_used_trigger_string_ids(&data));
                 }
-                if let Some(data) = read_chunk_data(&self.data, &self.chunks, ChunkType::MBRF) {
+                if let Some(data) = self.chunk_data(ChunkType::MBRF) {
                     used_strings.extend(scan_used_briefing_string_ids(&data));
                 }
                 used_strings.extend(self.raw_unit_settings().used_string_ids());
@@ -252,7 +330,8 @@ impl Chk {
     fn raw_scenario_props(&self) -> &Result<RawScenarioProps, ScenarioPropsError> {
         self.raw_scenario_props.get_or_init(|| {
             read_scenario_props(
-                &read_chunk_data(&self.data, &self.chunks, ChunkType::SPRP)
+                &self
+                    .chunk_data(ChunkType::SPRP)
                     .ok_or(ScenarioPropsError::ChunkMissing)?,
             )
         })
@@ -270,7 +349,8 @@ impl Chk {
     fn raw_force_settings(&self) -> &Result<RawForceSettings, ForceSettingsError> {
         self.raw_force_settings.get_or_init(|| {
             read_force_settings(
-                &read_chunk_data(&self.data, &self.chunks, ChunkType::FORC)
+                &self
+                    .chunk_data(ChunkType::FORC)
                     .ok_or(ForceSettingsError::ChunkMissing)?,
             )
         })
@@ -290,7 +370,7 @@ impl Chk {
     // vresion of them, and thus do expose the raw version. So we need a different name here
     fn raw_triggers_private(&self) -> &Result<Vec<RawTrigger>, TriggersError> {
         self.raw_triggers.get_or_init(|| {
-            let chunk_data = read_chunk_data(&self.data, &self.chunks, ChunkType::TRIG);
+            let chunk_data = self.chunk_data(ChunkType::TRIG);
             match chunk_data {
                 Some(ref data) => read_triggers(data),
                 None => Ok(Vec::new()),
@@ -313,7 +393,7 @@ impl Chk {
     /// [`Chk::raw_triggers`] omits because their comparison or number operation isn't one BW
     /// executes. Mission briefing triggers (`MBRF`) don't count.
     pub fn uses_eud(&self) -> bool {
-        read_chunk_data(&self.data, &self.chunks, ChunkType::TRIG)
+        self.chunk_data(ChunkType::TRIG)
             .is_some_and(|data| scan_trigger_uses_eud(&data))
     }
 
@@ -322,7 +402,7 @@ impl Chk {
     /// This scans the raw trigger records instead of parsing them, so it's much cheaper when the
     /// actions themselves aren't needed.
     pub fn trigger_action_stats(&self) -> TriggerActionStats {
-        read_chunk_data(&self.data, &self.chunks, ChunkType::TRIG)
+        self.chunk_data(ChunkType::TRIG)
             .map(|data| scan_trigger_action_stats(&data))
             .unwrap_or_default()
     }
@@ -332,7 +412,7 @@ impl Chk {
     // vresion of them, and thus do expose the raw version. So we need a different name here
     fn raw_briefing_private(&self) -> &Result<Vec<RawBriefingTrigger>, BriefingError> {
         self.raw_briefing.get_or_init(|| {
-            let chunk_data = read_chunk_data(&self.data, &self.chunks, ChunkType::MBRF);
+            let chunk_data = self.chunk_data(ChunkType::MBRF);
             match chunk_data {
                 Some(ref data) => read_briefing(data),
                 None => Ok(Vec::new()),
@@ -348,8 +428,8 @@ impl Chk {
     fn raw_unit_settings(&self) -> &Result<RawUnitSettings, UnitSettingsError> {
         self.raw_unit_settings.get_or_init(|| {
             RawUnitSettings::from_bytes(
-                read_chunk_data(&self.data, &self.chunks, ChunkType::UNIS),
-                read_chunk_data(&self.data, &self.chunks, ChunkType::UNIx),
+                self.chunk_data(ChunkType::UNIS),
+                self.chunk_data(ChunkType::UNIx),
             )
         })
     }
@@ -358,7 +438,8 @@ impl Chk {
         self.terrain
             .get_or_init(|| {
                 read_terrain(
-                    &read_chunk_data(&self.data, &self.chunks, ChunkType::MTXM)
+                    &self
+                        .chunk_data(ChunkType::MTXM)
                         .ok_or(TerrainError::ChunkMissing)?,
                     self.width(),
                     self.height(),
@@ -371,7 +452,8 @@ impl Chk {
         self.sprites
             .get_or_init(|| {
                 read_sprites(
-                    &read_chunk_data(&self.data, &self.chunks, ChunkType::THG2)
+                    &self
+                        .chunk_data(ChunkType::THG2)
                         .ok_or(SpriteError::ChunkMissing)?,
                 )
             })
@@ -382,7 +464,8 @@ impl Chk {
         self.placed_units
             .get_or_init(|| {
                 read_placed_units(
-                    &read_chunk_data(&self.data, &self.chunks, ChunkType::UNIT)
+                    &self
+                        .chunk_data(ChunkType::UNIT)
                         .ok_or(PlacedUnitsError::ChunkMissing)?,
                 )
             })
@@ -395,9 +478,11 @@ impl Chk {
     /// the same as an absent chunk (matching this crate's permissive parsing style).
     pub fn player_colors(&self) -> &PlayerColors {
         self.player_colors.get_or_init(|| {
-            let colr = read_chunk_data(&self.data, &self.chunks, ChunkType::COLR)
+            let colr = self
+                .chunk_data(ChunkType::COLR)
                 .and_then(|data| read_colr(&data).ok());
-            let crgb = read_chunk_data(&self.data, &self.chunks, ChunkType::CRGB)
+            let crgb = self
+                .chunk_data(ChunkType::CRGB)
                 .and_then(|data| read_crgb(&data).ok());
             resolve_player_colors(colr.as_ref(), crgb.as_ref())
         })
@@ -409,7 +494,8 @@ impl Chk {
         self.player_types
             .get_or_init(|| {
                 read_player_types(
-                    &read_chunk_data(&self.data, &self.chunks, ChunkType::OWNR)
+                    &self
+                        .chunk_data(ChunkType::OWNR)
                         .ok_or(PlayerTypesError::ChunkMissing)?,
                 )
             })
@@ -422,7 +508,8 @@ impl Chk {
         self.player_races
             .get_or_init(|| {
                 read_player_races(
-                    &read_chunk_data(&self.data, &self.chunks, ChunkType::SIDE)
+                    &self
+                        .chunk_data(ChunkType::SIDE)
                         .ok_or(PlayerRacesError::ChunkMissing)?,
                 )
             })
@@ -492,30 +579,13 @@ fn gather_chunk_map(data: &[u8], limits: &ResourceLimits) -> Result<ChunkMap, Ch
 
             if length >= min_size {
                 let length = length.min(max_size);
-                if !sections.contains_key(&tag) {
-                    sections
-                        .try_reserve(1)
-                        .map_err(|_| allocation_error(Resource::ChkChunks, 1))?;
-                }
-                let chunks = sections.entry(tag).or_default();
-                let chunk_count =
-                    chunks
-                        .len()
-                        .checked_add(1)
-                        .ok_or(ResourceLimitError::Exceeded {
-                            resource: Resource::ChkChunksPerTag,
-                            observed: usize::MAX,
-                            limit: limits.max_chk_chunks_per_tag,
-                        })?;
-                ensure_within(
-                    Resource::ChkChunksPerTag,
-                    chunk_count,
-                    limits.max_chk_chunks_per_tag,
-                )?;
-                chunks
-                    .try_reserve(1)
-                    .map_err(|_| allocation_error(Resource::ChkChunksPerTag, 1))?;
-                chunks.push(ChkChunk { offset, length });
+                // The store is the whole CHK, so each chunk's data is at its file offset
+                let chunk = ChkChunk {
+                    offset,
+                    length,
+                    store_offset: offset,
+                };
+                index_chunk(&mut sections, tag, chunk, limits)?;
             }
             by_offset
                 .try_reserve(1)
@@ -545,6 +615,39 @@ fn gather_chunk_map(data: &[u8], limits: &ResourceLimits) -> Result<ChunkMap, Ch
     Ok(sections)
 }
 
+/// Adds `chunk` to the index under `tag`, enforcing [ResourceLimits::max_chk_chunks_per_tag].
+fn index_chunk(
+    sections: &mut ChunkMap,
+    tag: ChunkTag,
+    chunk: ChkChunk,
+    limits: &ResourceLimits,
+) -> Result<(), ChkError> {
+    if !sections.contains_key(&tag) {
+        sections
+            .try_reserve(1)
+            .map_err(|_| allocation_error(Resource::ChkChunks, 1))?;
+    }
+    let chunks = sections.entry(tag).or_default();
+    let chunk_count = chunks
+        .len()
+        .checked_add(1)
+        .ok_or(ResourceLimitError::Exceeded {
+            resource: Resource::ChkChunksPerTag,
+            observed: usize::MAX,
+            limit: limits.max_chk_chunks_per_tag,
+        })?;
+    ensure_within(
+        Resource::ChkChunksPerTag,
+        chunk_count,
+        limits.max_chk_chunks_per_tag,
+    )?;
+    chunks
+        .try_reserve(1)
+        .map_err(|_| allocation_error(Resource::ChkChunksPerTag, 1))?;
+    chunks.push(chunk);
+    Ok(())
+}
+
 fn preflight_merged_chunk_sizes(
     chunk_map: &ChunkMap,
     limits: &ResourceLimits,
@@ -552,9 +655,9 @@ fn preflight_merged_chunk_sizes(
     for (tag, chunks) in chunk_map {
         let chunk_type: ChunkType = (*tag).into();
         if chunk_data_in_place(chunk_map, chunk_type).is_some() {
-            // Nothing is merged for this tag: its data is read straight out of the CHK, which
-            // `max_chk_bytes` already bounds. Real maps do have single chunks this limit would
-            // otherwise reject, e.g. an EUD map's 120+ MB `STRx`.
+            // Nothing is merged for this tag: its data is read straight out of the store, which
+            // `max_chk_retained_bytes` already bounds. Real maps do have single chunks this limit
+            // would otherwise reject, e.g. an EUD map's 120+ MB `STRx`.
             continue;
         }
         let merged_len = match chunk_type.multi_chunk_handling() {
@@ -587,8 +690,8 @@ fn preflight_merged_chunk_sizes(
     Ok(())
 }
 
-/// Returns where the data for `chunk_type` sits in the CHK, if it can be read in place rather than
-/// having to be merged from several chunks.
+/// Returns where the data for `chunk_type` sits in the store, if it can be read in place rather
+/// than having to be merged from several chunks.
 fn chunk_data_in_place(chunk_map: &ChunkMap, chunk_type: ChunkType) -> Option<Range<usize>> {
     let chunks = chunk_map.get::<ChunkTag>(&chunk_type.into())?;
     let chunk = match chunks.as_slice() {
@@ -598,14 +701,14 @@ fn chunk_data_in_place(chunk_map: &ChunkMap, chunk_type: ChunkType) -> Option<Ra
         }
         _ => return None,
     };
-    Some(chunk.offset..chunk.offset + chunk.length)
+    Some(chunk.store_range())
 }
 
 /// Reads the strings chunk of the given kind. A strings chunk can be nearly the whole CHK, so
-/// this shares `data` with the result instead of copying the chunk out of it whenever the chunk
+/// this shares `store` with the result instead of copying the chunk out of it whenever the chunk
 /// doesn't need merging.
 fn read_strings_data(
-    data: &Arc<Vec<u8>>,
+    store: &Arc<Vec<u8>>,
     chunk_map: &ChunkMap,
     kind: StringsChunkKind,
 ) -> Option<StringsChunkData> {
@@ -613,39 +716,43 @@ fn read_strings_data(
         StringsChunkKind::Legacy => ChunkType::STR,
         StringsChunkKind::Extended => ChunkType::STRx,
     };
-    if let Some(range) = chunk_data_in_place(chunk_map, chunk_type) {
-        return Some(StringsChunkData::shared(kind, data.clone(), range));
+    // Every indexed chunk lies within the store; the check only keeps a mistake in that from
+    // being a panic
+    if let Some(range) =
+        chunk_data_in_place(chunk_map, chunk_type).filter(|range| range.end <= store.len())
+    {
+        return Some(StringsChunkData::shared(kind, store.clone(), range));
     }
 
-    let merged = read_chunk_data(data, chunk_map, chunk_type)?.into_owned();
+    let merged = read_chunk_data(store, chunk_map, chunk_type)?.into_owned();
     Some(match kind {
         StringsChunkKind::Legacy => StringsChunkData::legacy(merged),
         StringsChunkKind::Extended => StringsChunkData::extended(merged),
     })
 }
 
+/// Returns the data for `chunk_type` with BW's rules for repeated chunks applied. See
+/// [Chk::chunk_data].
 fn read_chunk_data<'a>(
-    data: &'a [u8],
+    store: &'a [u8],
     chunk_map: &ChunkMap,
     chunk_type: ChunkType,
 ) -> Option<Cow<'a, [u8]>> {
     let chunks = chunk_map
         .get::<ChunkTag>(&chunk_type.into())
         .map(|v| v.as_slice())?;
+    // Every indexed chunk lies within the store, so this never fails in practice; it's fallible
+    // only so that a mistake in that would be a missing chunk rather than a panic
+    let data = |chunk: &ChkChunk| store.get(chunk.store_range());
 
     match chunks.len() {
         0 => None,
-        1 => {
-            let chunk = &chunks[0];
-            Some(Cow::Borrowed(
-                &data[chunk.offset..chunk.offset + chunk.length],
-            ))
-        }
+        1 => data(&chunks[0]).map(Cow::Borrowed),
         _ => {
             match chunk_type.multi_chunk_handling() {
-                MultiChunkHandling::FullOverwrite => chunks
-                    .last()
-                    .map(|c| Cow::Borrowed(&data[c.offset..c.offset + c.length])),
+                MultiChunkHandling::FullOverwrite => {
+                    chunks.last().and_then(data).map(Cow::Borrowed)
+                }
                 MultiChunkHandling::PartialOverwrite => {
                     // Each chunk overwrites the start of the result, for as long as the chunk is,
                     // so every byte ends up coming from the last chunk long enough to reach it.
@@ -658,9 +765,7 @@ fn read_chunk_data<'a>(
                     for chunk in chunks.iter().rev() {
                         let covered = result.len();
                         if chunk.length > covered {
-                            result.extend_from_slice(
-                                &data[chunk.offset + covered..chunk.offset + chunk.length],
-                            );
+                            result.extend_from_slice(data(chunk)?.get(covered..)?);
                         }
                     }
                     Some(Cow::Owned(result))
@@ -672,7 +777,7 @@ fn read_chunk_data<'a>(
                     let mut result = Vec::new();
                     result.try_reserve_exact(total_length).ok()?;
                     for chunk in chunks {
-                        result.extend_from_slice(&data[chunk.offset..chunk.offset + chunk.length]);
+                        result.extend_from_slice(data(chunk)?);
                     }
                     Some(Cow::Owned(result))
                 }
@@ -682,7 +787,7 @@ fn read_chunk_data<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::chk::placed_units::{UnitInstanceId, UnitState};
     use crate::chk::sprites::SpriteFlags;
     use crate::chk::triggers::{
@@ -690,7 +795,6 @@ mod tests {
     };
     use assert_ok::assert_ok;
     use rstest::rstest;
-    use smallvec::smallvec;
 
     use super::strings::*;
     use super::*;
@@ -699,6 +803,287 @@ mod tests {
     fn chk_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Chk>();
+        assert_send_sync::<ChkParser>();
+    }
+
+    /// The `(offset, length)` of each chunk: what an index says about the CHK file, whichever
+    /// store its chunks point into.
+    pub(crate) fn spans(chunks: &[ChkChunk]) -> Vec<(usize, usize)> {
+        chunks.iter().map(|c| (c.offset, c.length)).collect()
+    }
+
+    fn digest(bytes: &[u8]) -> (usize, u64) {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut hasher = DefaultHasher::new();
+        hasher.write(bytes);
+        (bytes.len(), hasher.finish())
+    }
+
+    /// A [Chk]'s chunk index and a digest of each tag's data. Everything else a [Chk] exposes is
+    /// derived from these, so comparing them is a cheap stand-in for comparing [snapshot]s.
+    fn stored_data(chk: &Chk) -> String {
+        let mut stored: Vec<_> = chk
+            .chunks()
+            .iter()
+            .map(|(tag, chunks)| {
+                let data = chk.chunk_data(ChunkType::from(tag));
+                (*tag, spans(chunks), data.as_deref().map(digest))
+            })
+            .collect();
+        stored.sort();
+        format!("{stored:?}")
+    }
+
+    /// Everything a [Chk] exposes, as `(what, Debug output)` pairs, for checking that two ways of
+    /// parsing a CHK agree. Bulk data is digested.
+    pub(crate) fn snapshot(chk: &Chk) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut add = |name: &str, value: String| out.push((name.to_owned(), value));
+
+        let mut index: Vec<_> = chk
+            .chunks()
+            .iter()
+            .map(|(tag, chunks)| (*tag, spans(chunks)))
+            .collect();
+        index.sort();
+        add("chunks", format!("{index:?}"));
+        for (tag, _) in &index {
+            let data = chk.chunk_data(ChunkType::from(tag));
+            add(
+                &format!("chunk_data({tag:?})"),
+                format!("{:?}", data.as_deref().map(digest)),
+            );
+        }
+
+        add("desired_encoding", format!("{:?}", chk.desired_encoding()));
+        add("format_version", format!("{:?}", chk.format_version()));
+        add("dimensions", format!("{:?}", (chk.width(), chk.height())));
+        add("tileset", format!("{:?}", chk.tileset()));
+        let strings = chk.strings();
+        let raw = &strings.inner;
+        add(
+            "strings",
+            format!(
+                "{:?}",
+                (
+                    strings.encoding,
+                    raw.data.kind,
+                    raw.max_len,
+                    raw.data.bytes_len()
+                )
+            ),
+        );
+        let decoded: Vec<_> = (0..raw.max_len.min(4096))
+            .map(|id| strings.get(StringId(id)))
+            .collect();
+        add("decoded strings", format!("{decoded:?}"));
+        add("scenario_props", format!("{:?}", chk.scenario_props()));
+        add("force_settings", format!("{:?}", chk.force_settings()));
+        add("raw_triggers", format!("{:?}", chk.raw_triggers()));
+        add("uses_eud", format!("{:?}", chk.uses_eud()));
+        add(
+            "trigger_action_stats",
+            format!("{:?}", chk.trigger_action_stats()),
+        );
+        add("raw_briefing", format!("{:?}", chk.raw_briefing()));
+        add(
+            "raw_unit_settings",
+            format!("{:?}", chk.raw_unit_settings()),
+        );
+        add("terrain", format!("{:?}", chk.terrain()));
+        add("sprites", format!("{:?}", chk.sprites()));
+        add("placed_units", format!("{:?}", chk.placed_units()));
+        add("player_colors", format!("{:?}", chk.player_colors()));
+        add("player_types", format!("{:?}", chk.player_types()));
+        add("player_races", format!("{:?}", chk.player_races()));
+        out
+    }
+
+    /// A parse result in a comparable form: the [snapshot] of a [Chk], or the error's Debug output.
+    pub(crate) fn outcome(result: Result<Chk, ChkError>) -> Result<Vec<(String, String)>, String> {
+        result
+            .map(|chk| snapshot(&chk))
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Asserts that two [outcome]s are the same, naming the first thing that differs.
+    pub(crate) fn assert_same_outcome(
+        actual: &Result<Vec<(String, String)>, String>,
+        expected: &Result<Vec<(String, String)>, String>,
+        context: &str,
+    ) {
+        match (actual, expected) {
+            (Ok(actual), Ok(expected)) => {
+                assert_eq!(actual.len(), expected.len(), "{context}");
+                for ((name, actual), (_, expected)) in actual.iter().zip(expected) {
+                    assert!(actual == expected, "{context}: {name} differs");
+                }
+            }
+            (Err(actual), Err(expected)) => assert_eq!(actual, expected, "{context}"),
+            (actual, expected) => panic!(
+                "{context}: got {:?}, expected {:?}",
+                actual.as_ref().err(),
+                expected.as_ref().err()
+            ),
+        }
+    }
+
+    /// Calls `f` with the name and bytes of every CHK in the test assets: the `.chk` files, and
+    /// the CHK of every map file that has one that can be read.
+    pub(crate) fn for_each_asset_chk(mut f: impl FnMut(&str, Vec<u8>)) {
+        fn walk(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, files);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        files.sort();
+
+        for path in files {
+            let name = path.strip_prefix(&root).unwrap().display().to_string();
+            let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            match extension.to_ascii_lowercase().as_str() {
+                "chk" => f(&name, std::fs::read(&path).unwrap()),
+                "scm" | "scx" => {
+                    let bytes = std::fs::read(&path).unwrap();
+                    let chk = crate::Mpq::from_bytes(&bytes)
+                        .and_then(|mpq| mpq.read_file(crate::CHK_PATH, None));
+                    if let Ok(chk) = chk {
+                        f(&format!("{name} CHK"), chk);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A CHK that only parses as intended by following a jump chunk back to data already passed,
+    /// the way protectors hide chunks: lt.chk, then a `MASK` chunk hidden in the data of a chunk
+    /// BW ignores, and a jump back to it. The hidden `MASK` replaces lt.chk's.
+    pub(crate) fn chk_with_backward_jump() -> Vec<u8> {
+        let mut data = LT_CHK.to_vec();
+        let hidden_start = data.len() + 8;
+        data.extend(chunk(*b"HIDE", &chunk(*b"MASK", b"hidden")));
+        let jump_end = data.len() + 8;
+        data.extend_from_slice(b"JUMP");
+        data.extend_from_slice(&(-((jump_end - hidden_start) as i32)).to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn chk_with_backward_jump_uses_the_hidden_chunk() {
+        let data = chk_with_backward_jump();
+        let mut parser = ChkParser::new(None, &ResourceLimits::default());
+        assert!(matches!(
+            parser.feed(&data),
+            Err(ChkError::NeedsRandomAccess)
+        ));
+
+        let chk = assert_ok!(Chk::from_bytes(data, None));
+        assert_eq!(chk.chunks()[b"MASK"].len(), 2);
+        assert_eq!(
+            chk.chunk_data(ChunkType::MASK).as_deref(),
+            Some(&b"hidden"[..])
+        );
+    }
+
+    #[test]
+    fn push_parser_matches_whole_buffer_parse_for_every_asset() {
+        let limits = ResourceLimits::default();
+        let mut streamed = Vec::new();
+        let mut needs_random_access = Vec::new();
+        let mut chks: Vec<(String, Vec<u8>)> = Vec::new();
+        // None of the assets has a jump chunk that goes backwards (Secret_Bound.chk's only go out
+        // of bounds, and are ignored), so one is made for the fallback.
+        chks.push((
+            "lt.chk with a backward jump".into(),
+            chk_with_backward_jump(),
+        ));
+        // Many of the map files hold the same CHK as a `.chk` asset, which is only checked once.
+        // This maps a CHK's digest to whether it needed random access.
+        let mut seen = HashMap::new();
+        let mut check = |name: &str, data: Vec<u8>| {
+            let key = digest(&data);
+            if let Some(&random_access) = seen.get(&key) {
+                let names = if random_access {
+                    &mut needs_random_access
+                } else {
+                    &mut streamed
+                };
+                names.push(name.to_owned());
+                return;
+            }
+            let reference = Chk::from_whole_buffer_with_limits(data.clone(), None, &limits);
+            let expected_stored = reference.as_ref().ok().map(stored_data);
+            let expected = outcome(reference);
+
+            // Formatting every accessor's result takes a while for the larger CHKs, so that full
+            // comparison is done once, for the parser fed everything at once. How the bytes are
+            // split up can only change what ends up in the index and the store, which is what
+            // the other piece sizes are compared on.
+            let mut piece_sizes = vec![data.len().max(1), 4096];
+            if data.len() <= 4 << 20 {
+                piece_sizes.push(7);
+            }
+            if data.len() <= 256 << 10 {
+                piece_sizes.push(1);
+            }
+            let mut random_access = Vec::new();
+            for piece_size in piece_sizes {
+                let mut parser = ChkParser::new(None, &limits);
+                let fed = data
+                    .chunks(piece_size)
+                    .try_for_each(|piece| parser.feed(piece));
+                let context = format!("{name}, {piece_size} byte pieces");
+                match fed {
+                    Err(ChkError::NeedsRandomAccess) => random_access.push(true),
+                    fed => {
+                        random_access.push(false);
+                        let parsed = fed.and_then(|()| parser.finish());
+                        if piece_size == data.len().max(1) {
+                            assert_same_outcome(&outcome(parsed), &expected, &context);
+                        } else {
+                            let stored = parsed.as_ref().ok().map(stored_data);
+                            assert!(stored == expected_stored, "{context}");
+                        }
+                    }
+                }
+            }
+            // Whether a stream has to give up doesn't depend on how it's split up
+            assert!(random_access.windows(2).all(|w| w[0] == w[1]), "{name}");
+            seen.insert(key, random_access[0]);
+            if random_access[0] {
+                needs_random_access.push(name.to_owned());
+            } else {
+                streamed.push(name.to_owned());
+            }
+
+            // Whichever path it takes, `from_bytes` gives the reference result
+            let parsed = Chk::from_bytes_with_limits(data, None, &limits);
+            let stored = parsed.as_ref().ok().map(stored_data);
+            assert!(stored == expected_stored, "{name}, from_bytes");
+        };
+        for (name, data) in chks.drain(..) {
+            check(&name, data);
+        }
+        for_each_asset_chk(&mut check);
+
+        for name in ["lt.chk", "Secret_Bound.chk", "large_eud_strx.scx CHK"] {
+            assert!(streamed.iter().any(|s| s == name), "{name}: {streamed:?}");
+        }
+        assert!(
+            needs_random_access
+                .iter()
+                .any(|s| s == "lt.chk with a backward jump"),
+            "{needs_random_access:?}"
+        );
     }
 
     const LT_CHK: &[u8] = include_bytes!("../../assets/lt.chk");
@@ -709,7 +1094,8 @@ mod tests {
         for chk_bytes in [LT_CHK, SECRET_BOUND_CHK] {
             let chk = assert_ok!(Chk::from_bytes(chk_bytes.into(), None));
 
-            let trigger_data = read_chunk_data(&chk.data, &chk.chunks, ChunkType::TRIG)
+            let trigger_data = chk
+                .chunk_data(ChunkType::TRIG)
                 .expect("fixture has a trigger chunk");
             let scanned_trigger_ids =
                 scan_used_trigger_string_ids(&trigger_data).collect::<Vec<_>>();
@@ -718,7 +1104,8 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(scanned_trigger_ids, parsed_trigger_ids);
 
-            let briefing_data = read_chunk_data(&chk.data, &chk.chunks, ChunkType::MBRF)
+            let briefing_data = chk
+                .chunk_data(ChunkType::MBRF)
                 .expect("fixture has a briefing chunk");
             let scanned_briefing_ids =
                 scan_used_briefing_string_ids(&briefing_data).collect::<Vec<_>>();
@@ -776,272 +1163,50 @@ mod tests {
         let mut chunks = result
             .chunks
             .iter()
-            .map(|(k, v)| (ChunkType::from(k), v.clone()))
+            .map(|(k, v)| (ChunkType::from(k), spans(v)))
             .collect::<Vec<_>>();
-        chunks.sort_by_key(|(_, v)| v[0].offset);
+        chunks.sort_by_key(|(_, v)| v[0].0);
 
         assert_eq!(
             chunks,
             vec![
-                (
-                    VER,
-                    smallvec![ChkChunk {
-                        offset: 8,
-                        length: 2
-                    }]
-                ),
-                (
-                    IVER,
-                    smallvec![ChkChunk {
-                        offset: 18,
-                        length: 2
-                    }]
-                ),
-                (
-                    IVE2,
-                    smallvec![ChkChunk {
-                        offset: 28,
-                        length: 2
-                    }]
-                ),
-                (
-                    VCOD,
-                    smallvec![ChkChunk {
-                        offset: 38,
-                        length: 1040
-                    }]
-                ),
-                (
-                    IOWN,
-                    smallvec![ChkChunk {
-                        offset: 1086,
-                        length: 12
-                    }]
-                ),
-                (
-                    OWNR,
-                    smallvec![ChkChunk {
-                        offset: 1106,
-                        length: 12
-                    }]
-                ),
-                (
-                    ERA,
-                    smallvec![ChkChunk {
-                        offset: 1126,
-                        length: 2
-                    }]
-                ),
-                (
-                    DIM,
-                    smallvec![ChkChunk {
-                        offset: 1136,
-                        length: 4
-                    }]
-                ),
-                (
-                    SIDE,
-                    smallvec![ChkChunk {
-                        offset: 1148,
-                        length: 12
-                    }]
-                ),
-                (
-                    MTXM,
-                    smallvec![ChkChunk {
-                        offset: 1168,
-                        length: 32768
-                    }]
-                ),
-                (
-                    PUNI,
-                    smallvec![ChkChunk {
-                        offset: 33944,
-                        length: 5700
-                    }]
-                ),
-                (
-                    UPGR,
-                    smallvec![ChkChunk {
-                        offset: 39652,
-                        length: 1748
-                    }]
-                ),
-                (
-                    PTEC,
-                    smallvec![ChkChunk {
-                        offset: 41408,
-                        length: 912
-                    }]
-                ),
-                (
-                    UNIT,
-                    smallvec![ChkChunk {
-                        offset: 42328,
-                        length: 4248
-                    }]
-                ),
-                (
-                    ISOM,
-                    smallvec![ChkChunk {
-                        offset: 46584,
-                        length: 67080
-                    }]
-                ),
-                (
-                    TILE,
-                    smallvec![ChkChunk {
-                        offset: 113672,
-                        length: 32768
-                    }]
-                ),
-                (
-                    DD2,
-                    smallvec![ChkChunk {
-                        offset: 146448,
-                        length: 896
-                    }]
-                ),
-                (
-                    THG2,
-                    smallvec![ChkChunk {
-                        offset: 147352,
-                        length: 540
-                    }]
-                ),
-                (
-                    MASK,
-                    smallvec![ChkChunk {
-                        offset: 147900,
-                        length: 16384
-                    }]
-                ),
-                (
-                    STR,
-                    smallvec![ChkChunk {
-                        offset: 164292,
-                        length: 2273
-                    }]
-                ),
-                (
-                    UPRP,
-                    smallvec![ChkChunk {
-                        offset: 166573,
-                        length: 1280
-                    }]
-                ),
-                (
-                    UPUS,
-                    smallvec![ChkChunk {
-                        offset: 167861,
-                        length: 64
-                    }]
-                ),
-                (
-                    MRGN,
-                    smallvec![ChkChunk {
-                        offset: 167933,
-                        length: 1280
-                    }]
-                ),
-                (
-                    TRIG,
-                    smallvec![ChkChunk {
-                        offset: 169221,
-                        length: 7200
-                    }]
-                ),
-                (
-                    MBRF,
-                    smallvec![ChkChunk {
-                        offset: 176429,
-                        length: 0
-                    }]
-                ),
-                (
-                    SPRP,
-                    smallvec![ChkChunk {
-                        offset: 176437,
-                        length: 4
-                    }]
-                ),
-                (
-                    FORC,
-                    smallvec![ChkChunk {
-                        offset: 176449,
-                        length: 20
-                    }]
-                ),
-                (
-                    WAV,
-                    smallvec![ChkChunk {
-                        offset: 176477,
-                        length: 2048
-                    }]
-                ),
-                (
-                    UNIS,
-                    smallvec![ChkChunk {
-                        offset: 178533,
-                        length: 4048
-                    }]
-                ),
-                (
-                    UPGS,
-                    smallvec![ChkChunk {
-                        offset: 182589,
-                        length: 598
-                    }]
-                ),
-                (
-                    TECS,
-                    smallvec![ChkChunk {
-                        offset: 183195,
-                        length: 216
-                    }]
-                ),
-                (
-                    SWNM,
-                    smallvec![ChkChunk {
-                        offset: 183419,
-                        length: 1024
-                    }]
-                ),
-                (
-                    PUPx,
-                    smallvec![ChkChunk {
-                        offset: 184451,
-                        length: 2318
-                    }]
-                ),
-                (
-                    PTEx,
-                    smallvec![ChkChunk {
-                        offset: 186777,
-                        length: 1672
-                    }]
-                ),
-                (
-                    UNIx,
-                    smallvec![ChkChunk {
-                        offset: 188457,
-                        length: 4168
-                    }]
-                ),
-                (
-                    UPGx,
-                    smallvec![ChkChunk {
-                        offset: 192633,
-                        length: 794
-                    }]
-                ),
-                (
-                    TECx,
-                    smallvec![ChkChunk {
-                        offset: 193435,
-                        length: 396
-                    }]
-                )
+                (VER, vec![(8, 2)]),
+                (IVER, vec![(18, 2)]),
+                (IVE2, vec![(28, 2)]),
+                (VCOD, vec![(38, 1040)]),
+                (IOWN, vec![(1086, 12)]),
+                (OWNR, vec![(1106, 12)]),
+                (ERA, vec![(1126, 2)]),
+                (DIM, vec![(1136, 4)]),
+                (SIDE, vec![(1148, 12)]),
+                (MTXM, vec![(1168, 32768)]),
+                (PUNI, vec![(33944, 5700)]),
+                (UPGR, vec![(39652, 1748)]),
+                (PTEC, vec![(41408, 912)]),
+                (UNIT, vec![(42328, 4248)]),
+                (ISOM, vec![(46584, 67080)]),
+                (TILE, vec![(113672, 32768)]),
+                (DD2, vec![(146448, 896)]),
+                (THG2, vec![(147352, 540)]),
+                (MASK, vec![(147900, 16384)]),
+                (STR, vec![(164292, 2273)]),
+                (UPRP, vec![(166573, 1280)]),
+                (UPUS, vec![(167861, 64)]),
+                (MRGN, vec![(167933, 1280)]),
+                (TRIG, vec![(169221, 7200)]),
+                (MBRF, vec![(176429, 0)]),
+                (SPRP, vec![(176437, 4)]),
+                (FORC, vec![(176449, 20)]),
+                (WAV, vec![(176477, 2048)]),
+                (UNIS, vec![(178533, 4048)]),
+                (UPGS, vec![(182589, 598)]),
+                (TECS, vec![(183195, 216)]),
+                (SWNM, vec![(183419, 1024)]),
+                (PUPx, vec![(184451, 2318)]),
+                (PTEx, vec![(186777, 1672)]),
+                (UNIx, vec![(188457, 4168)]),
+                (UPGx, vec![(192633, 794)]),
+                (TECx, vec![(193435, 396)])
             ]
         )
     }
@@ -1326,7 +1491,7 @@ mod tests {
         assert_ok!(Chk::from_bytes(SECRET_BOUND.into(), None));
     }
 
-    fn chunk(tag: ChunkTag, contents: &[u8]) -> Vec<u8> {
+    pub(crate) fn chunk(tag: ChunkTag, contents: &[u8]) -> Vec<u8> {
         let mut result = Vec::with_capacity(8 + contents.len());
         result.extend_from_slice(&tag);
         result.extend_from_slice(&(contents.len() as i32).to_le_bytes());
@@ -1450,20 +1615,8 @@ mod tests {
         .concat();
 
         let sections = assert_ok!(gather_chunk_map(&data, &ResourceLimits::default()));
-        assert_eq!(
-            sections[b"\0\0\0\0"].as_slice(),
-            [ChkChunk {
-                offset: 16,
-                length: 1
-            }]
-        );
-        assert_eq!(
-            sections[b"WHAT"].as_slice(),
-            [ChkChunk {
-                offset: 33,
-                length: 2
-            }]
-        );
+        assert_eq!(spans(&sections[b"\0\0\0\0"]), [(16, 1)]);
+        assert_eq!(spans(&sections[b"WHAT"]), [(33, 2)]);
     }
 
     #[test]
@@ -1600,10 +1753,22 @@ mod tests {
         );
     }
 
-    /// Whether the strings chunk is read out of the CHK's own bytes instead of a copy of them.
+    /// Whether the strings chunk is read out of the CHK's own store instead of a copy of it.
     fn strings_are_read_in_place(chk: &Chk) -> bool {
         let strings = chk.raw_strings.data.read_str_bytes(0);
-        chk.data().as_ptr_range().contains(&strings.as_ptr())
+        chk.store.as_ptr_range().contains(&strings.as_ptr())
+    }
+
+    #[test]
+    fn strings_are_read_in_place_from_a_whole_chk() {
+        let data = minimal_chk_with_extra(&[]);
+        let chk = assert_ok!(Chk::from_whole_buffer_with_limits(
+            data.clone(),
+            None,
+            &ResourceLimits::default()
+        ));
+        assert_eq!(*chk.store, data);
+        assert!(strings_are_read_in_place(&chk));
     }
 
     #[test]
@@ -1627,14 +1792,13 @@ mod tests {
         // 랜능크 하제 v2.1.3, a 5 MB `.scx` with a 127 MB CHK. Nearly all of that is one `STRx`
         // chunk: 31 KB of strings, then the map's EUD payload.
         let (chk, _mpq) = assert_ok!(crate::extract_chk_from_map(LARGE_EUD_STRX, None, None));
-        assert_eq!(chk.data().len(), 127_455_624);
-        assert_eq!(
-            chk.chunks()[b"STRx"].as_slice(),
-            [ChkChunk {
-                offset: 266_900,
-                length: 127_188_716
-            }]
-        );
+        assert_eq!(spans(&chk.chunks()[b"STRx"]), [(266_900, 127_188_716)]);
+        // Only the indexed chunks' data is kept (here that's nearly all of the 127,455,624 byte
+        // CHK, since a strings chunk is kept whole), and nothing more is reserved for it.
+        let indexed_len: usize = chk.chunks().values().flatten().map(|c| c.length).sum();
+        assert_eq!(chk.store.len(), indexed_len);
+        assert!(chk.store.len() < 127_455_624);
+        assert!(chk.store.capacity() - chk.store.len() < 4096);
         // Copying the chunk out would double what parsing this map costs.
         assert!(strings_are_read_in_place(&chk));
 
@@ -1648,7 +1812,7 @@ mod tests {
 
     /// Builds the minimal set of chunks required for [`Chk::from_bytes`] to succeed (`VER `,
     /// `DIM `, `ERA `, `STR `), followed by any additional raw chunk bytes.
-    fn minimal_chk_with_extra(extra: &[u8]) -> Vec<u8> {
+    pub(crate) fn minimal_chk_with_extra(extra: &[u8]) -> Vec<u8> {
         let mut data = Vec::new();
         data.extend(chunk(*b"VER ", &206u16.to_le_bytes()));
         data.extend(chunk(*b"DIM ", &[64, 0, 64, 0]));
@@ -1806,8 +1970,10 @@ mod tests {
         let ownr_tag: ChunkTag = ChunkType::OWNR.into();
         let ownr_chunks = &chk.chunks()[&ownr_tag];
         assert_eq!(ownr_chunks.len(), 2);
-        let decoy = &chk.data()[ownr_chunks[0].offset..ownr_chunks[0].offset + 12];
+        // `offset` is where the chunk is in the file, whatever the Chk kept
+        let decoy = &OCOC_BOUND[ownr_chunks[0].offset..ownr_chunks[0].offset + 12];
         assert_eq!(decoy, [154, 65, 0, 0, 205, 22, 0, 0, 241, 10, 0, 0]);
+        assert_eq!(&chk.store[ownr_chunks[0].store_range()], decoy);
 
         assert_eq!(
             raw_bytes(assert_ok!(chk.player_types())),
