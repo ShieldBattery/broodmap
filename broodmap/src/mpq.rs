@@ -471,6 +471,27 @@ const COMPRESSION_BZIP2: u8 = 0x10;
 /// reverse of the order they were applied in when compressing), matching SC:R's Storm.
 const DECOMPRESSION_ORDER: [u8; 3] = [COMPRESSION_IMPLODE, COMPRESSION_BZIP2, COMPRESSION_ZLIB];
 
+/// Makes room in `output` for `additional` more bytes of a file that has at most `remaining`
+/// bytes left to produce (`additional` included).
+///
+/// Growth is geometric, like `Vec`'s own, so memory still only follows output that was actually
+/// produced, but it stops at what the file can still add. `Vec` would double past that: a
+/// 130 MiB file read in 16 MiB sectors would end up holding a 256 MiB buffer.
+fn reserve_file_output(
+    output: &mut Vec<u8>,
+    additional: usize,
+    remaining: usize,
+) -> Result<(), MpqError> {
+    if output.capacity() - output.len() >= additional {
+        return Ok(());
+    }
+    let growth = additional.max(output.len().min(remaining));
+    output
+        .try_reserve_exact(growth)
+        .map_err(|_| allocation_error(Resource::MpqFileBytes, growth))?;
+    Ok(())
+}
+
 /// Size of the scratch buffer decompressors write into before output is bounds-checked.
 const DECOMPRESSION_CHUNK_SIZE: usize = 4096;
 
@@ -583,9 +604,8 @@ impl<'a> SectorOutput<'a> {
         let append_len = data
             .len()
             .min(self.max_append.saturating_sub(self.appended_len));
-        self.output
-            .try_reserve(append_len)
-            .map_err(|_| allocation_error(Resource::MpqFileBytes, append_len))?;
+        let remaining = self.max_append.saturating_sub(self.appended_len);
+        reserve_file_output(self.output, append_len, remaining)?;
         self.output.extend_from_slice(&data[..append_len]);
         self.appended_len += append_len;
         Ok(())
@@ -1003,9 +1023,7 @@ impl<'a> Mpq<'a> {
                 // Some protectors add extra data past the file's stated length. Truncate it while
                 // appending to the final buffer.
                 let slice_len = sector.len().min(bytes_left);
-                result
-                    .try_reserve(slice_len)
-                    .map_err(|_| allocation_error(Resource::MpqFileBytes, slice_len))?;
+                reserve_file_output(&mut result, slice_len, bytes_left)?;
                 result.extend_from_slice(&sector[..slice_len]);
                 sector.len()
             };

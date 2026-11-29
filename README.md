@@ -6,7 +6,9 @@ files, and offers handling for the archive format (MPQ) as well as the internal 
 
 ## Untrusted maps
 
-The default `ResourceLimits` cap extracted files at 64 MiB and MPQ sector expansion at 500:1.
+The default `ResourceLimits` cap extracted files and CHK data at 192 MiB, room for a real EUD
+map's 127.5 MB CHK (most of it EUD payload), and MPQ sector expansion at 500:1.
+A parsed `Chk` keeps the whole CHK in memory, so that cap is roughly what one parse can cost.
 Every decompression stage uses the original sector's actual byte length, including intermediate
 stages. A 4 KiB allowance preserves small sectors, and compatibility zero-padding also counts
 against the expansion limit. This is a per-sector policy, not a whole-upload ratio guarantee.

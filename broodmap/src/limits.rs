@@ -37,6 +37,10 @@ pub struct ResourceLimits {
     /// Maximum retained chunks sharing one tag.
     pub max_chk_chunks_per_tag: usize,
     /// Maximum number of bytes produced by merging chunks with the same tag.
+    ///
+    /// This only applies where a merge allocates: several chunks of a type whose chunks append to
+    /// or partially overwrite each other. A tag's only chunk, or the last one of a type where
+    /// later chunks replace earlier ones, is read in place and bounded by `max_chk_bytes` alone.
     pub max_merged_chunk_bytes: usize,
 }
 
@@ -69,14 +73,18 @@ impl ResourceLimits {
 }
 
 impl Default for ResourceLimits {
+    /// The file and CHK sizes leave room for the CHKs of real EUD maps: one 5 MB `.scx` the game
+    /// loads has a 127.5 MB CHK, nearly all of it the EUD payload in one `STRx` chunk. A parsed
+    /// [`crate::Chk`] holds the whole CHK in memory, so `max_chk_bytes` is roughly what one parse
+    /// can cost, plus up to `max_merged_chunk_bytes` for each kind of chunk that has to be merged.
     fn default() -> Self {
         Self {
             max_map_bytes: 256 * MIB,
             max_mpq_table_entries: 512 * 1024,
-            max_mpq_file_bytes: 64 * MIB,
+            max_mpq_file_bytes: 192 * MIB,
             max_mpq_compression_ratio: 500,
             max_mpq_file_sectors: 128 * 1024,
-            max_chk_bytes: 64 * MIB,
+            max_chk_bytes: 192 * MIB,
             max_chk_chunks: 64 * 1024,
             max_chk_chunks_per_tag: 64 * 1024,
             max_merged_chunk_bytes: 64 * MIB,
