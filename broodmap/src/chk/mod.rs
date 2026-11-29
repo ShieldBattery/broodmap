@@ -27,8 +27,8 @@ use crate::chk::scenario_props::{
 };
 use crate::chk::sprites::{Sprite, SpriteError, read_sprites};
 use crate::chk::strings::{
-    ChkDecode, RawStringsChunk, StringEncoding, StringsChunk, StringsChunkData, StringsChunkError,
-    StringsChunkKind, UsedChkStrings,
+    ChkDecode, KeptRun, RawStringsChunk, StringEncoding, StringsChunk, StringsChunkData,
+    StringsChunkError, StringsChunkKind, UsedChkStrings,
 };
 use crate::chk::terrain::{TerrainError, TerrainTileIds, read_terrain};
 use crate::chk::tileset::{Tileset, TilesetError, read_tileset};
@@ -70,14 +70,37 @@ pub struct ChkChunk {
     /// Where the data for this chunk starts in its [Chk]'s store: `offset` when the store is the
     /// whole CHK, or a position in the packed chunk data a [ChkParser] keeps.
     store_offset: usize,
+    /// Whether only parts of the data were kept (see [ChkChunk::kept_sparsely]). What was kept is
+    /// described by the chunk's [SparseChunk].
+    sparse: bool,
 }
 
 impl ChkChunk {
-    /// The range of this chunk's data in its [Chk]'s store.
-    fn store_range(&self) -> Range<usize> {
-        self.store_offset..self.store_offset.saturating_add(self.length)
+    /// Whether only parts of this chunk's data were kept, which a [ChkParser] does for a strings
+    /// chunk declared longer than 1 MiB: its strings can be read through [Chk::strings], but
+    /// [Chk::chunk_data] has no data for it.
+    pub fn kept_sparsely(&self) -> bool {
+        self.sparse
+    }
+
+    /// The range of this chunk's data in its [Chk]'s store, if all of it is there.
+    fn store_range(&self) -> Option<Range<usize>> {
+        (!self.sparse).then(|| self.store_offset..self.store_offset.saturating_add(self.length))
     }
 }
+
+/// What a [ChkParser] kept of a chunk it kept sparsely.
+#[derive(Debug)]
+pub(crate) struct SparseChunk {
+    /// How many bytes were kept, which are in the store from the chunk's `store_offset` on.
+    pub(crate) kept_len: usize,
+    pub(crate) runs: Vec<KeptRun>,
+}
+
+/// The [SparseChunk] of each chunk kept sparsely, by tag. A tag with a sparse chunk has no other
+/// chunk (see [ChkError::NeedsRandomAccess]), and only strings chunks are kept sparsely, so this
+/// holds at most two.
+pub(crate) type SparseChunks = Vec<(ChunkTag, SparseChunk)>;
 
 #[derive(Error, Debug)]
 pub enum ChkError {
@@ -93,14 +116,15 @@ pub enum ChkError {
     InvalidTileset(TilesetError),
     #[error("Missing required chunk: {0}")]
     MissingRequiredChunk(ChunkType),
-    /// A [ChkParser] reached a jump chunk that moves the read position backwards, which a stream
-    /// can't follow. The CHK has to be parsed from a buffer holding all of it instead, e.g. with
-    /// [Chk::from_bytes].
-    #[error("CHK has a jump chunk that moves backwards, which can't be followed while streaming")]
+    /// A [ChkParser] reached something it can't handle as a stream: a jump chunk that moves the
+    /// read position backwards, or a strings chunk repeated where one of them is kept sparsely
+    /// (BW merges those, which needs all of each one's data). The CHK has to be parsed from a
+    /// buffer holding all of it instead, e.g. with [Chk::from_bytes].
+    #[error(
+        "CHK has a backward jump chunk or repeated large strings chunks, which can't be parsed \
+         while streaming"
+    )]
     NeedsRandomAccess,
-    /// [ChkParser::skip] was asked to skip more bytes than [ChkParser::skippable] allowed.
-    #[error("tried to skip {requested} CHK bytes when only {skippable} could be skipped")]
-    SkippedTooMuch { requested: usize, skippable: usize },
 }
 
 pub type ChunkMap = HashMap<ChunkTag, SmallVec<[ChkChunk; 1]>>;
@@ -152,9 +176,10 @@ impl Chk {
     /// gathering its chunks.
     ///
     /// The result keeps only the data of the chunks it indexes, the same as a [ChkParser] fed
-    /// these bytes would, and `data` is dropped. A CHK whose jump chunks point backwards (which
-    /// some protected maps use) can't be parsed that way, and keeps `data` whole instead, so for
-    /// those `data` has to fit in [ResourceLimits::max_chk_retained_bytes].
+    /// these bytes would, and `data` is dropped. A CHK the parser can't stream (see
+    /// [ChkError::NeedsRandomAccess]: backward jump chunks, which some protected maps use, or
+    /// repeated strings chunks where one is over 1 MiB) keeps `data` whole instead, so for those
+    /// `data` has to fit in [ResourceLimits::max_chk_retained_bytes].
     ///
     /// If `str_encoding` is [None], the string encoding will be automatically detected from the
     /// contents of the file. Note that this detection is not guaranteed to be correct (but neither
@@ -202,14 +227,15 @@ impl Chk {
             limits.max_chk_retained_bytes,
         )?;
         let chunks = gather_chunk_map(&data, limits)?;
-        Self::from_parts(Arc::new(data), chunks, str_encoding)
+        Self::from_parts(Arc::new(data), chunks, SparseChunks::new(), str_encoding)
     }
 
-    /// Creates a [Chk] from a store and the chunk index pointing into it, reading the chunks that
-    /// are parsed eagerly.
+    /// Creates a [Chk] from a store, the chunk index pointing into it, and what was kept of the
+    /// chunks kept sparsely, reading the chunks that are parsed eagerly.
     fn from_parts(
         store: Arc<Vec<u8>>,
         chunks: ChunkMap,
+        mut sparse: SparseChunks,
         str_encoding: Option<StringEncoding>,
     ) -> Result<Self, ChkError> {
         let format_version = read_format_version(
@@ -218,11 +244,14 @@ impl Chk {
         )
         .map_err(ChkError::InvalidFormatVersion)?;
         // `STRx` replaces `STR ` when a map has both.
-        let raw_strings = read_strings_data(&store, &chunks, StringsChunkKind::Extended)
-            .or_else(|| read_strings_data(&store, &chunks, StringsChunkKind::Legacy))
-            .ok_or(StringsChunkError::NoStringsChunk)
-            .and_then(RawStringsChunk::from_data)
-            .map_err(ChkError::InvalidStringsChunk)?;
+        let raw_strings =
+            read_strings_data(&store, &chunks, &mut sparse, StringsChunkKind::Extended)
+                .or_else(|| {
+                    read_strings_data(&store, &chunks, &mut sparse, StringsChunkKind::Legacy)
+                })
+                .ok_or(StringsChunkError::NoStringsChunk)
+                .and_then(RawStringsChunk::from_data)
+                .map_err(ChkError::InvalidStringsChunk)?;
         let dimensions = read_dimensions(
             &read_chunk_data(&store, &chunks, ChunkType::DIM)
                 .ok_or(ChkError::MissingRequiredChunk(ChunkType::DIM))?,
@@ -269,8 +298,9 @@ impl Chk {
 
     /// Returns the validated chunk index gathered while constructing this CHK. Each chunk's
     /// `offset` is the position of its data in the CHK file, and its `length` is how much of that
-    /// data was kept (chunks longer than their type's maximum size are cut off). The data itself
-    /// comes from [Chk::chunk_data].
+    /// data is indexed (chunks longer than their type's maximum size are cut off). The data itself
+    /// comes from [Chk::chunk_data], except for a chunk that was
+    /// [kept sparsely](ChkChunk::kept_sparsely).
     ///
     /// This is not a list of every chunk header in the file. Chunks shorter than their type's
     /// minimum size are left out, as are empty chunks with a tag this crate has no handling for:
@@ -284,6 +314,11 @@ impl Chk {
     /// [ChunkType::multi_chunk_handling]), or [None] if the CHK has no chunk of that type in
     /// [Chk::chunks] (or merging them fails to allocate). This is borrowed when one chunk supplies
     /// all of it, and merged into a new buffer otherwise.
+    ///
+    /// Also [None] for a strings chunk (`STR `/`STRx`) that was
+    /// [kept sparsely](ChkChunk::kept_sparsely), as one declared longer than 1 MiB is: only its
+    /// string table and strings were kept. The strings are available through [Chk::strings], and
+    /// the raw chunk from the map's MPQ.
     pub fn chunk_data(&self, chunk_type: ChunkType) -> Option<Cow<'_, [u8]>> {
         read_chunk_data(&self.store, &self.chunks, chunk_type)
     }
@@ -584,6 +619,7 @@ fn gather_chunk_map(data: &[u8], limits: &ResourceLimits) -> Result<ChunkMap, Ch
                     offset,
                     length,
                     store_offset: offset,
+                    sparse: false,
                 };
                 index_chunk(&mut sections, tag, chunk, limits)?;
             }
@@ -655,9 +691,10 @@ fn preflight_merged_chunk_sizes(
     for (tag, chunks) in chunk_map {
         let chunk_type: ChunkType = (*tag).into();
         if chunk_data_in_place(chunk_map, chunk_type).is_some() {
-            // Nothing is merged for this tag: its data is read straight out of the store, which
-            // `max_chk_retained_bytes` already bounds. Real maps do have single chunks this limit
-            // would otherwise reject, e.g. an EUD map's 120+ MB `STRx`.
+            // Nothing is merged for this tag: its data is read straight out of the store (or for
+            // a chunk kept sparsely, what was kept of it is), which `max_chk_retained_bytes`
+            // already bounds. Real maps do have single chunks this limit would otherwise reject,
+            // e.g. an EUD map's 120+ MB `STRx`.
             continue;
         }
         let merged_len = match chunk_type.multi_chunk_handling() {
@@ -690,38 +727,46 @@ fn preflight_merged_chunk_sizes(
     Ok(())
 }
 
-/// Returns where the data for `chunk_type` sits in the store, if it can be read in place rather
-/// than having to be merged from several chunks.
-fn chunk_data_in_place(chunk_map: &ChunkMap, chunk_type: ChunkType) -> Option<Range<usize>> {
+/// Returns the one chunk that supplies all the data for `chunk_type`, if it can be read in place
+/// rather than having to be merged from several chunks.
+fn chunk_data_in_place(chunk_map: &ChunkMap, chunk_type: ChunkType) -> Option<&ChkChunk> {
     let chunks = chunk_map.get::<ChunkTag>(&chunk_type.into())?;
-    let chunk = match chunks.as_slice() {
-        [chunk] => chunk,
+    match chunks.as_slice() {
+        [chunk] => Some(chunk),
         [.., last] if chunk_type.multi_chunk_handling() == MultiChunkHandling::FullOverwrite => {
-            last
+            Some(last)
         }
-        _ => return None,
-    };
-    Some(chunk.store_range())
+        _ => None,
+    }
 }
 
 /// Reads the strings chunk of the given kind. A strings chunk can be nearly the whole CHK, so
 /// this shares `store` with the result instead of copying the chunk out of it whenever the chunk
-/// doesn't need merging.
+/// doesn't need merging. What was kept of a chunk kept sparsely is taken out of `sparse`.
 fn read_strings_data(
     store: &Arc<Vec<u8>>,
     chunk_map: &ChunkMap,
+    sparse: &mut SparseChunks,
     kind: StringsChunkKind,
 ) -> Option<StringsChunkData> {
     let chunk_type = match kind {
         StringsChunkKind::Legacy => ChunkType::STR,
         StringsChunkKind::Extended => ChunkType::STRx,
     };
-    // Every indexed chunk lies within the store; the check only keeps a mistake in that from
-    // being a panic
-    if let Some(range) =
-        chunk_data_in_place(chunk_map, chunk_type).filter(|range| range.end <= store.len())
-    {
-        return Some(StringsChunkData::shared(kind, store.clone(), range));
+    if let Some(chunk) = chunk_data_in_place(chunk_map, chunk_type) {
+        // Every indexed chunk's kept data lies within the store; the checks only keep a mistake
+        // in that from being a panic
+        if chunk.sparse {
+            let tag = ChunkTag::from(chunk_type);
+            let index = sparse.iter().position(|(t, _)| *t == tag)?;
+            let (_, SparseChunk { kept_len, runs }) = sparse.swap_remove(index);
+            let kept = chunk.store_offset..chunk.store_offset.checked_add(kept_len)?;
+            return (kept.end <= store.len())
+                .then(|| StringsChunkData::sparse(kind, store.clone(), kept, chunk.length, runs));
+        }
+        if let Some(range) = chunk.store_range().filter(|range| range.end <= store.len()) {
+            return Some(StringsChunkData::shared(kind, store.clone(), range));
+        }
     }
 
     let merged = read_chunk_data(store, chunk_map, chunk_type)?.into_owned();
@@ -741,9 +786,10 @@ fn read_chunk_data<'a>(
     let chunks = chunk_map
         .get::<ChunkTag>(&chunk_type.into())
         .map(|v| v.as_slice())?;
-    // Every indexed chunk lies within the store, so this never fails in practice; it's fallible
-    // only so that a mistake in that would be a missing chunk rather than a panic
-    let data = |chunk: &ChkChunk| store.get(chunk.store_range());
+    // Every indexed chunk lies within the store, so this only fails for a chunk kept sparsely; it's
+    // fallible otherwise only so that a mistake in that would be a missing chunk rather than a
+    // panic
+    let data = |chunk: &ChkChunk| store.get(chunk.store_range()?);
 
     match chunks.len() {
         0 => None,
@@ -819,41 +865,79 @@ pub(crate) mod tests {
         (bytes.len(), hasher.finish())
     }
 
-    /// A [Chk]'s chunk index and a digest of each tag's data. Everything else a [Chk] exposes is
-    /// derived from these, so comparing them is a cheap stand-in for comparing [snapshot]s.
-    fn stored_data(chk: &Chk) -> String {
-        let mut stored: Vec<_> = chk
-            .chunks()
-            .iter()
-            .map(|(tag, chunks)| {
-                let data = chk.chunk_data(ChunkType::from(tag));
-                (*tag, spans(chunks), data.as_deref().map(digest))
-            })
-            .collect();
-        stored.sort();
-        format!("{stored:?}")
+    /// What a [stored_data] or [snapshot] shows as the data of a chunk that was kept sparsely,
+    /// which has no data to compare. [assert_same_outcome] doesn't compare these: the strings
+    /// they hold are compared instead.
+    const KEPT_SPARSELY: &str = "kept sparsely";
+
+    /// Limits under which the whole-buffer reference keeps any CHK in the test assets, including
+    /// the 127 MB one, while the default limits apply to everything else.
+    pub(crate) fn whole_buffer_limits() -> ResourceLimits {
+        ResourceLimits {
+            max_mpq_file_bytes: 256 << 20,
+            max_chk_retained_bytes: 256 << 20,
+            ..ResourceLimits::default()
+        }
     }
 
-    /// Everything a [Chk] exposes, as `(what, Debug output)` pairs, for checking that two ways of
-    /// parsing a CHK agree. Bulk data is digested.
-    pub(crate) fn snapshot(chk: &Chk) -> Vec<(String, String)> {
+    /// A [Chk]'s chunk index, a digest of each tag's data, and a digest of its strings. Everything
+    /// else a [Chk] exposes is derived from these, so comparing them is a cheap stand-in for
+    /// comparing [snapshot]s.
+    fn stored_data(chk: &Chk) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        let mut add = |name: &str, value: String| out.push((name.to_owned(), value));
-
         let mut index: Vec<_> = chk
             .chunks()
             .iter()
             .map(|(tag, chunks)| (*tag, spans(chunks)))
             .collect();
         index.sort();
-        add("chunks", format!("{index:?}"));
+        out.push(("chunks".to_owned(), format!("{index:?}")));
         for (tag, _) in &index {
-            let data = chk.chunk_data(ChunkType::from(tag));
-            add(
-                &format!("chunk_data({tag:?})"),
-                format!("{:?}", data.as_deref().map(digest)),
-            );
+            let data = if chk.chunks()[tag].iter().any(|c| c.kept_sparsely()) {
+                KEPT_SPARSELY.to_owned()
+            } else {
+                let data = chk.chunk_data(ChunkType::from(tag));
+                format!("{:?}", data.as_deref().map(digest))
+            };
+            out.push((format!("chunk_data({tag:?})"), data));
         }
+
+        let raw = &chk.raw_strings;
+        let mut strings = Vec::new();
+        for id in 0..raw.max_len.min(1 << 16) {
+            if let Some(bytes) = raw.get_raw_bytes(StringId(id)) {
+                strings.extend_from_slice(&id.to_le_bytes());
+                strings.extend_from_slice(bytes);
+            }
+        }
+        out.push((
+            "raw strings".to_owned(),
+            format!(
+                "{:?}",
+                (
+                    raw.data.kind,
+                    raw.max_len,
+                    raw.data.bytes_len(),
+                    digest(&strings)
+                )
+            ),
+        ));
+        out
+    }
+
+    /// A parse result's [stored_data], or the error's Debug output.
+    fn stored_outcome(result: &Result<Chk, ChkError>) -> Result<Vec<(String, String)>, String> {
+        result
+            .as_ref()
+            .map(stored_data)
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Everything a [Chk] exposes, as `(what, Debug output)` pairs, for checking that two ways of
+    /// parsing a CHK agree. Bulk data is digested.
+    pub(crate) fn snapshot(chk: &Chk) -> Vec<(String, String)> {
+        let mut out = stored_data(chk);
+        let mut add = |name: &str, value: String| out.push((name.to_owned(), value));
 
         add("desired_encoding", format!("{:?}", chk.desired_encoding()));
         add("format_version", format!("{:?}", chk.format_version()));
@@ -915,7 +999,11 @@ pub(crate) mod tests {
         match (actual, expected) {
             (Ok(actual), Ok(expected)) => {
                 assert_eq!(actual.len(), expected.len(), "{context}");
-                for ((name, actual), (_, expected)) in actual.iter().zip(expected) {
+                for ((name, actual), (expected_name, expected)) in actual.iter().zip(expected) {
+                    assert_eq!(name, expected_name, "{context}");
+                    if actual == KEPT_SPARSELY || expected == KEPT_SPARSELY {
+                        continue;
+                    }
                     assert!(actual == expected, "{context}: {name} differs");
                 }
             }
@@ -953,7 +1041,8 @@ pub(crate) mod tests {
                 "chk" => f(&name, std::fs::read(&path).unwrap()),
                 "scm" | "scx" => {
                     let bytes = std::fs::read(&path).unwrap();
-                    let chk = crate::Mpq::from_bytes(&bytes)
+                    // Read whole, the 127 MB CHK is over the default file size limit
+                    let chk = crate::Mpq::from_bytes_with_limits(&bytes, &whole_buffer_limits())
                         .and_then(|mpq| mpq.read_file(crate::CHK_PATH, None));
                     if let Ok(chk) = chk {
                         f(&format!("{name} CHK"), chk);
@@ -997,6 +1086,7 @@ pub(crate) mod tests {
     #[test]
     fn push_parser_matches_whole_buffer_parse_for_every_asset() {
         let limits = ResourceLimits::default();
+        let reference_limits = whole_buffer_limits();
         let mut streamed = Vec::new();
         let mut needs_random_access = Vec::new();
         let mut chks: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1020,8 +1110,9 @@ pub(crate) mod tests {
                 names.push(name.to_owned());
                 return;
             }
-            let reference = Chk::from_whole_buffer_with_limits(data.clone(), None, &limits);
-            let expected_stored = reference.as_ref().ok().map(stored_data);
+            let reference =
+                Chk::from_whole_buffer_with_limits(data.clone(), None, &reference_limits);
+            let expected_stored = stored_outcome(&reference);
             let expected = outcome(reference);
 
             // Formatting every accessor's result takes a while for the larger CHKs, so that full
@@ -1050,8 +1141,8 @@ pub(crate) mod tests {
                         if piece_size == data.len().max(1) {
                             assert_same_outcome(&outcome(parsed), &expected, &context);
                         } else {
-                            let stored = parsed.as_ref().ok().map(stored_data);
-                            assert!(stored == expected_stored, "{context}");
+                            let stored = stored_outcome(&parsed);
+                            assert_same_outcome(&stored, &expected_stored, &context);
                         }
                     }
                 }
@@ -1067,8 +1158,8 @@ pub(crate) mod tests {
 
             // Whichever path it takes, `from_bytes` gives the reference result
             let parsed = Chk::from_bytes_with_limits(data, None, &limits);
-            let stored = parsed.as_ref().ok().map(stored_data);
-            assert!(stored == expected_stored, "{name}, from_bytes");
+            let stored = stored_outcome(&parsed);
+            assert_same_outcome(&stored, &expected_stored, &format!("{name}, from_bytes"));
         };
         for (name, data) in chks.drain(..) {
             check(&name, data);
@@ -1755,7 +1846,7 @@ pub(crate) mod tests {
 
     /// Whether the strings chunk is read out of the CHK's own store instead of a copy of it.
     fn strings_are_read_in_place(chk: &Chk) -> bool {
-        let strings = chk.raw_strings.data.read_str_bytes(0);
+        let strings = chk.raw_strings.data.read_str_bytes(0).unwrap();
         chk.store.as_ptr_range().contains(&strings.as_ptr())
     }
 
@@ -1782,7 +1873,7 @@ pub(crate) mod tests {
         let data = minimal_chk_with_extra(&chunk(*b"STR ", &[9, 0, 4, 0, b'a', 0]));
         let chk = assert_ok!(Chk::from_bytes(data, None));
         assert!(!strings_are_read_in_place(&chk));
-        assert_eq!(chk.raw_strings.data.read_str_bytes(4), b"a");
+        assert_eq!(chk.raw_strings.data.read_str_bytes(4), Some(&b"a"[..]));
     }
 
     const LARGE_EUD_STRX: &[u8] = include_bytes!("../../assets/large_eud_strx.scx");
@@ -1791,16 +1882,26 @@ pub(crate) mod tests {
     fn eud_map_with_a_huge_strings_chunk_parses_under_default_limits() {
         // 랜능크 하제 v2.1.3, a 5 MB `.scx` with a 127 MB CHK. Nearly all of that is one `STRx`
         // chunk: 31 KB of strings, then the map's EUD payload.
-        let (chk, _mpq) = assert_ok!(crate::extract_chk_from_map(LARGE_EUD_STRX, None, None));
-        assert_eq!(spans(&chk.chunks()[b"STRx"]), [(266_900, 127_188_716)]);
-        // Only the indexed chunks' data is kept (here that's nearly all of the 127,455,624 byte
-        // CHK, since a strings chunk is kept whole), and nothing more is reserved for it.
-        let indexed_len: usize = chk.chunks().values().flatten().map(|c| c.length).sum();
-        assert_eq!(chk.store.len(), indexed_len);
-        assert!(chk.store.len() < 127_455_624);
+        let (chk, mpq) = assert_ok!(crate::extract_chk_from_map(LARGE_EUD_STRX, None, None));
+        let strx = &chk.chunks()[b"STRx"];
+        assert_eq!(spans(strx), [(266_900, 127_188_716)]);
+        // Of the `STRx`, only its string table and strings are kept, not the payload after them,
+        // so the whole Chk keeps a fraction of a MiB, and nothing more is reserved for it.
+        assert!(strx[0].kept_sparsely());
+        assert_eq!(chk.chunk_data(ChunkType::STRx), None);
+        assert!(chk.store.len() < 1 << 20, "{}", chk.store.len());
         assert!(chk.store.capacity() - chk.store.len() < 4096);
-        // Copying the chunk out would double what parsing this map costs.
+        // What's kept of the strings is read in place, not copied out of the store.
         assert!(strings_are_read_in_place(&chk));
+
+        // Every string is what the whole-buffer reference reads out of the whole chunk
+        let limits = whole_buffer_limits();
+        let data = assert_ok!(
+            crate::Mpq::from_bytes_with_limits(mpq.data(), &limits)
+                .and_then(|mpq| mpq.read_file(crate::CHK_PATH, None))
+        );
+        let reference = assert_ok!(Chk::from_whole_buffer_with_limits(data, None, &limits));
+        assert_same_strings(&chk, &reference, "large_eud_strx.scx");
 
         assert!(chk.uses_eud());
         assert_eq!(assert_ok!(chk.placed_units()).len(), 194);
@@ -1808,6 +1909,85 @@ pub(crate) mod tests {
             assert_ok!(chk.scenario_props()).name.as_deref(),
             Some("랜능크 \u{4}하제 v2.1.3")
         );
+    }
+
+    /// Asserts that two [Chk]s have the same strings: the same strings chunk shape, the same raw
+    /// bytes for every string id (one at a time, and through the batched lookup encoding detection
+    /// uses), and the same encoding and decoded strings, both as detected for the map and when
+    /// every string counts towards detection. Values are compared without being printed, since
+    /// strings can be megabytes long.
+    ///
+    /// Hostile tables can make the strings add up to gigabytes (every id pointing into one long
+    /// unterminated region), so past a budget long strings are compared by their length and ends
+    /// only, and decoding and detection use a sample of the ids whose strings are short.
+    pub(crate) fn assert_same_strings(actual: &Chk, expected: &Chk, context: &str) {
+        const FULL_COMPARISON_BYTES: usize = 32 << 20;
+        const DECODED_IDS: usize = 20_000;
+        const DECODED_LEN: usize = 4096;
+
+        let (a, e) = (&actual.raw_strings, &expected.raw_strings);
+        assert_eq!(
+            (a.data.kind, a.max_len, a.data.bytes_len()),
+            (e.data.kind, e.max_len, e.data.bytes_len()),
+            "{context}"
+        );
+        let same = |budget: &mut usize, actual: Option<&[u8]>, expected: Option<&[u8]>| match (
+            actual, expected,
+        ) {
+            (Some(actual), Some(expected)) if actual.len() == expected.len() => {
+                if actual.len() <= 1024 || actual.len() <= *budget {
+                    *budget = budget.saturating_sub(actual.len());
+                    actual == expected
+                } else {
+                    actual[..512] == expected[..512]
+                        && actual[actual.len() - 512..] == expected[expected.len() - 512..]
+                }
+            }
+            (actual, expected) => actual.is_none() && expected.is_none(),
+        };
+        // One past the last string too, which is out of bounds
+        let ids: Vec<StringId> = (0..=e.max_len).map(StringId).collect();
+        let mut budget = FULL_COMPARISON_BYTES;
+        for &id in &ids {
+            assert!(
+                same(&mut budget, a.get_raw_bytes(id), e.get_raw_bytes(id)),
+                "{context}: {id:?} differs"
+            );
+        }
+        let actual_batch = a.raw_bytes_for_ids(ids.iter().copied());
+        let expected_batch = e.raw_bytes_for_ids(ids.iter().copied());
+        assert_eq!(actual_batch.len(), expected_batch.len(), "{context}");
+        let mut budget = FULL_COMPARISON_BYTES;
+        for (actual, expected) in actual_batch.into_iter().zip(expected_batch) {
+            assert!(
+                same(&mut budget, Some(actual), Some(expected)),
+                "{context}: batched lookup differs"
+            );
+        }
+
+        let step = ids.len().div_ceil(DECODED_IDS).max(1);
+        let decoded_ids: HashSet<StringId> = ids
+            .iter()
+            .copied()
+            .step_by(step)
+            .filter(|&id| e.get_raw_bytes(id).is_none_or(|s| s.len() <= DECODED_LEN))
+            .collect();
+        let pairs = [
+            (actual.strings().clone(), expected.strings().clone()),
+            (
+                StringsChunk::with_auto_encoding(a.clone(), decoded_ids.clone()),
+                StringsChunk::with_auto_encoding(e.clone(), decoded_ids.clone()),
+            ),
+        ];
+        for (actual, expected) in pairs {
+            assert_eq!(actual.encoding, expected.encoding, "{context}");
+            for &id in &decoded_ids {
+                assert!(
+                    actual.get(id) == expected.get(id),
+                    "{context}: decoded {id:?} differs"
+                );
+            }
+        }
     }
 
     /// Builds the minimal set of chunks required for [`Chk::from_bytes`] to succeed (`VER `,
@@ -1973,7 +2153,7 @@ pub(crate) mod tests {
         // `offset` is where the chunk is in the file, whatever the Chk kept
         let decoy = &OCOC_BOUND[ownr_chunks[0].offset..ownr_chunks[0].offset + 12];
         assert_eq!(decoy, [154, 65, 0, 0, 205, 22, 0, 0, 241, 10, 0, 0]);
-        assert_eq!(&chk.store[ownr_chunks[0].store_range()], decoy);
+        assert_eq!(&chk.store[ownr_chunks[0].store_range().unwrap()], decoy);
 
         assert_eq!(
             raw_bytes(assert_ok!(chk.player_types())),

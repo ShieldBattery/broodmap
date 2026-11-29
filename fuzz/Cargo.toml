@@ -94,6 +94,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "chk_sparse_strings"
+path = "fuzz_targets/chk_sparse_strings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "seed_gen"
 path = "seed_gen/main.rs"
 test = false

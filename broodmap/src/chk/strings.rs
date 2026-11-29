@@ -69,6 +69,56 @@ enum StringsBytes {
         chk: Arc<Vec<u8>>,
         range: Range<usize>,
     },
+    /// The parts of a large strings chunk that its string table can reach, shared with the
+    /// [`crate::Chk`] they were kept for (see [`crate::ChkParser`]). The rest of the chunk was
+    /// never kept: in an EUD map that's the 100+ MB payload that follows a few KB of strings.
+    Sparse(SparseBytes),
+}
+
+/// What was kept of a strings chunk kept sparsely.
+#[derive(Debug, Clone)]
+struct SparseBytes {
+    store: Arc<Vec<u8>>,
+    /// Where the kept bytes are in `store`: every run, one after another.
+    kept: Range<usize>,
+    /// The length of the chunk's data, including what wasn't kept.
+    len: usize,
+    runs: Vec<KeptRun>,
+}
+
+/// A stretch of a sparsely kept strings chunk's data that was kept. It starts `start` bytes into
+/// the chunk's data and `kept_offset` bytes into what was kept of it, and runs until the next
+/// run's `kept_offset` (or the end of what was kept). Runs are in chunk order, and never adjoin:
+/// bytes that are contiguous in the chunk are one run, so a string the run holds the start of
+/// is in it up to its terminator.
+///
+/// `u32` is enough, and keeps a hostile string table's runs small: a chunk's declared length is
+/// at most `i32::MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeptRun {
+    pub(crate) start: u32,
+    pub(crate) kept_offset: u32,
+}
+
+impl SparseBytes {
+    /// The run holding `offset`, as where it starts in the chunk and its bytes.
+    fn run_at(&self, offset: usize) -> Option<(usize, &[u8])> {
+        let index = self
+            .runs
+            .partition_point(|run| run.start as usize <= offset)
+            .checked_sub(1)?;
+        let run = self.runs.get(index)?;
+        let kept_len = self.kept.len();
+        let end = self
+            .runs
+            .get(index + 1)
+            .map_or(kept_len, |next| next.kept_offset as usize);
+        let begin = self.kept.start.checked_add(run.kept_offset as usize)?;
+        let end = self.kept.start.checked_add(end.min(kept_len))?;
+        let bytes = self.store.get(begin..end)?;
+        let start = run.start as usize;
+        (offset - start < bytes.len()).then_some((start, bytes))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -102,11 +152,37 @@ impl StringsChunkData {
         }
     }
 
-    fn bytes(&self) -> &[u8] {
-        match &self.data {
-            StringsBytes::Owned(data) => data,
-            StringsBytes::Shared { chk, range } => &chk[range.clone()],
+    /// Uses the parts of a strings chunk `len` bytes long that were kept, `runs` of it stored one
+    /// after another in `kept` of `store`, as the string data without copying them. Panics if
+    /// `kept` is out of bounds; runs that don't fit in it are treated as not kept.
+    pub(crate) fn sparse(
+        kind: StringsChunkKind,
+        store: Arc<Vec<u8>>,
+        kept: Range<usize>,
+        len: usize,
+        runs: Vec<KeptRun>,
+    ) -> Self {
+        assert!(kept.start <= kept.end && kept.end <= store.len());
+        Self {
+            kind,
+            data: StringsBytes::Sparse(SparseBytes {
+                store,
+                kept,
+                len,
+                runs,
+            }),
         }
+    }
+
+    /// The contiguous run of data that holds `offset`, as where it starts in the chunk's data and
+    /// its bytes, or [None] if `offset` is out of bounds or wasn't kept.
+    fn run_at(&self, offset: usize) -> Option<(usize, &[u8])> {
+        let bytes = match &self.data {
+            StringsBytes::Owned(data) => data.as_slice(),
+            StringsBytes::Shared { chk, range } => chk.get(range.clone())?,
+            StringsBytes::Sparse(sparse) => return sparse.run_at(offset),
+        };
+        (offset < bytes.len()).then_some((0, bytes))
     }
 
     /// Returns the size of a dimension (an offset or the string count) in this strings chunk.
@@ -117,52 +193,39 @@ impl StringsChunkData {
         }
     }
 
-    /// Returns the length of the total data section in bytes.
+    /// Returns the length of the total data section in bytes. For a chunk kept sparsely, this is
+    /// the length of the whole chunk, not just the parts that were kept.
     pub fn bytes_len(&self) -> usize {
-        self.bytes().len()
+        match &self.data {
+            StringsBytes::Owned(data) => data.len(),
+            StringsBytes::Shared { range, .. } => range.len(),
+            StringsBytes::Sparse(sparse) => sparse.len,
+        }
     }
 
-    /// Returns the bytes for a particular string at `offset`, reading all bytes until a null byte
-    /// or the end of the data is encountered. The encoding of this string is not guaranteed, and
-    /// it should be decoded before use.
-    ///
-    /// This does not check the bounds of the data section, and will panic if `offset` exceeds the
-    /// bounds.
-    pub fn read_str_bytes(&self, offset: usize) -> &[u8] {
-        let data = &self.bytes()[offset..];
-        data.split(|b| *b == 0).next().unwrap_or(data)
+    /// Returns the bytes of the string at `offset`: everything up to a null byte or the end of the
+    /// data. [None] if `offset` is out of bounds, or (for a chunk kept sparsely) isn't the start
+    /// of a string its table points to. The encoding of this string is not guaranteed, and it
+    /// should be decoded before use.
+    pub(crate) fn read_str_bytes(&self, offset: usize) -> Option<&[u8]> {
+        let (start, run) = self.run_at(offset)?;
+        let data = run.get(offset - start..)?;
+        Some(data.split(|b| *b == 0).next().unwrap_or(data))
     }
 
     /// Returns a dimension-sized value at the specified index, or [None] if the index exceeds the
     /// bounds of the data. Note that this will only check the bounds relative to the entire data
     /// section, so indexes that exceed the chunk's stated maximum length but still reside in the
     /// string data will return a value.
-    pub fn get_dim(&self, index: usize) -> Option<usize> {
+    pub(crate) fn get_dim(&self, index: usize) -> Option<usize> {
         let dim_size = self.dim_size();
         let offset = index.checked_mul(dim_size)?;
-        let bytes = self.bytes().get(offset..offset.checked_add(dim_size)?)?;
+        let (start, run) = self.run_at(offset)?;
+        let offset = offset - start;
+        let bytes = run.get(offset..offset.checked_add(dim_size)?)?;
         match self.kind {
-            StringsChunkKind::Legacy => {
-                Some(u16::from_le_bytes(bytes.try_into().unwrap()) as usize)
-            }
-            StringsChunkKind::Extended => {
-                Some(u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
-            }
-        }
-    }
-
-    /// Returns a dimension-sized value at the specified index. Will panic if the index exceeds the
-    /// bounds of the data section.
-    pub fn get_dim_unchecked(&self, index: usize) -> usize {
-        match self.kind {
-            StringsChunkKind::Legacy => {
-                let offset = index * 2;
-                u16::from_le_bytes(self.bytes()[offset..offset + 2].try_into().unwrap()) as usize
-            }
-            StringsChunkKind::Extended => {
-                let offset = index * 4;
-                u32::from_le_bytes(self.bytes()[offset..offset + 4].try_into().unwrap()) as usize
-            }
+            StringsChunkKind::Legacy => Some(u16::from_le_bytes(bytes.try_into().ok()?) as usize),
+            StringsChunkKind::Extended => Some(u32::from_le_bytes(bytes.try_into().ok()?) as usize),
         }
     }
 }
@@ -194,66 +257,77 @@ impl RawStringsChunk {
         let max_len = data
             .get_dim(0)
             .ok_or(StringsChunkError::DataTooShort)?
-            .min((data.bytes_len() - dim_size) / dim_size);
+            .min(data.bytes_len().saturating_sub(dim_size) / dim_size);
 
         Ok(RawStringsChunk { data, max_len })
+    }
+
+    /// The offset of the string at index `index`, if it's in bounds.
+    fn string_offset(&self, index: StringId) -> Option<usize> {
+        let index = index.0;
+        if index == 0 || index >= self.max_len {
+            return None;
+        }
+        self.data
+            .get_dim(index)
+            .filter(|&offset| offset < self.data.bytes_len())
     }
 
     /// Returns the bytes that make up the string at index `index`, or [None] if the index is out of
     /// bounds. The encoding of this string is not guaranteed, and it should be decoded before use.
     pub fn get_raw_bytes(&self, index: StringId) -> Option<&[u8]> {
-        let index = index.0;
-        if index == 0 || index >= self.max_len {
-            return None;
-        }
-        let offset = self.data.get_dim_unchecked(index);
-        if offset >= self.data.bytes_len() {
-            return None;
-        }
-
-        Some(self.data.read_str_bytes(offset))
+        self.data.read_str_bytes(self.string_offset(index)?)
     }
 
     /// Returns the raw bytes for a set of string IDs while scanning the backing string data at
     /// most once. This matters for encoding detection: protected input can point many different
     /// IDs into the same long unterminated byte range, which would otherwise cause quadratic
     /// repeated terminator searches.
-    fn raw_bytes_for_ids(&self, string_ids: impl IntoIterator<Item = StringId>) -> Vec<&[u8]> {
+    pub(crate) fn raw_bytes_for_ids(
+        &self,
+        string_ids: impl IntoIterator<Item = StringId>,
+    ) -> Vec<&[u8]> {
         let mut offsets = string_ids
             .into_iter()
-            .filter_map(|id| {
-                let index = id.0;
-                if index == 0 || index >= self.max_len {
-                    return None;
-                }
-                let offset = self.data.get_dim_unchecked(index);
-                (offset < self.data.bytes_len()).then_some(offset)
-            })
+            .filter_map(|id| self.string_offset(id))
             .collect::<Vec<_>>();
         offsets.sort_unstable_by(|a, b| b.cmp(a));
 
-        let data = self.data.bytes();
-        let Some(&furthest) = offsets.first() else {
-            return Vec::new();
-        };
-        // Start at the end of the furthest string instead of the end of the data. Every other
-        // string starts before that one, and what follows the strings can be far larger than
-        // they are: an EUD map's `STRx` chunk is a few KB of strings and 100+ MB of payload.
-        let furthest_end = data[furthest..]
-            .iter()
-            .position(|b| *b == 0)
-            .map_or(data.len(), |len| furthest + len);
-        let mut scan_pos = furthest_end;
-        let mut next_terminator = furthest_end;
         let mut result = Vec::with_capacity(offsets.len());
-        for offset in offsets {
-            while scan_pos > offset {
-                scan_pos -= 1;
-                if data[scan_pos] == 0 {
-                    next_terminator = scan_pos;
+        let mut offsets = offsets.into_iter().peekable();
+        // The data is scanned one contiguous run at a time (a chunk that wasn't kept sparsely is
+        // one run), taking the strings that start in it, furthest first. Every string ends in the
+        // run it starts in, since a run of a sparse chunk holds each string it has the start of
+        // up to its terminator.
+        while let Some(&furthest) = offsets.peek() {
+            let Some((run_start, run)) = self.data.run_at(furthest) else {
+                // Not reachable: every in-bounds offset of a sparse chunk's table was kept
+                offsets.next();
+                continue;
+            };
+            // Start at the end of the furthest string instead of the end of the run. Every other
+            // string in the run starts before that one, and what follows the strings can be far
+            // larger than they are: an EUD map's `STRx` chunk is a few KB of strings and 100+ MB
+            // of payload (though that much is only ever in a run if it was read whole).
+            let furthest = furthest - run_start;
+            let furthest_end = run[furthest..]
+                .iter()
+                .position(|b| *b == 0)
+                .map_or(run.len(), |len| furthest + len);
+            let mut scan_pos = furthest_end;
+            let mut next_terminator = furthest_end;
+            // Offsets are in descending order and the furthest is in this run, so the ones from
+            // its start on are all in it
+            while let Some(offset) = offsets.next_if(|&offset| offset >= run_start) {
+                let offset = offset - run_start;
+                while scan_pos > offset {
+                    scan_pos -= 1;
+                    if run[scan_pos] == 0 {
+                        next_terminator = scan_pos;
+                    }
                 }
+                result.push(&run[offset..next_terminator]);
             }
-            result.push(&data[offset..next_terminator]);
         }
         result
     }

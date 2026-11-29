@@ -2,8 +2,11 @@ use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use crate::chk::chunk_type::{ChunkTag, ChunkType};
-use crate::chk::strings::StringEncoding;
-use crate::chk::{Chk, ChkChunk, ChkError, ChunkMap, index_chunk, preflight_merged_chunk_sizes};
+use crate::chk::strings::{KeptRun, StringEncoding};
+use crate::chk::{
+    Chk, ChkChunk, ChkError, ChunkMap, SparseChunk, SparseChunks, index_chunk,
+    preflight_merged_chunk_sizes,
+};
 use crate::limits::{
     Resource, ResourceLimitError, ResourceLimits, allocation_error, ensure_within,
 };
@@ -15,30 +18,44 @@ use crate::limits::{
 /// gives for the same bytes, but the CHK never has to be in memory whole: a parse costs about what
 /// it keeps, not the CHK's size.
 ///
-/// Bytes the parser has no use for (the data of chunks too short to be indexed, or past their
-/// type's maximum size) don't need to be fed at all: [ChkParser::skippable] says how many of the
-/// upcoming bytes are like that, and [ChkParser::skip] passes over them.
+/// A strings chunk (`STR ` or `STRx`) declared longer than 1 MiB is kept sparsely: only its
+/// string table and the strings that table points to. That's all its strings are read from, and
+/// EUD maps keep 100+ MB of payload after them. [Chk::chunk_data] has no data for such a chunk.
 ///
-/// Some protected maps have jump chunks that move the read position back to data already passed,
-/// which a stream can't follow. The parser reports [ChkError::NeedsRandomAccess] when it reaches
-/// one, and the CHK has to be parsed from a buffer holding all of it instead (which
-/// [Chk::from_bytes_with_limits] does).
+/// Every byte of the CHK has to be fed, but bytes the parser has no use for (the data of chunks
+/// too short to be indexed, or past their type's maximum size, or the parts of a sparsely kept
+/// strings chunk that no string is in) cost only a constant amount of work per [ChkParser::feed]
+/// call, not per byte.
 ///
-/// [ResourceLimits::max_chk_bytes] bounds how many bytes may be fed and skipped in total, and
-/// [ResourceLimits::max_chk_retained_bytes] how many of them may be kept. After an error other
-/// than [ChkError::SkippedTooMuch] the parser should be dropped: further calls won't panic, but
-/// what they return is meaningless.
+/// Some CHKs can't be parsed this way, and the parser reports [ChkError::NeedsRandomAccess] when
+/// it reaches the point where that's clear: jump chunks that move the read position back to data
+/// already passed (which some protected maps have), and repeated strings chunks where one is kept
+/// sparsely (BW merges them, which needs all of each one's data). Those have to be parsed from a
+/// buffer holding all of the CHK instead (which [Chk::from_bytes_with_limits] does).
+///
+/// [ResourceLimits::max_chk_bytes] bounds how many bytes may be fed in total, and
+/// [ResourceLimits::max_chk_retained_bytes] how many of them may be kept. After an error the
+/// parser should be dropped: further calls won't panic, but what they return is meaningless.
 pub struct ChkParser {
     limits: ResourceLimits,
     str_encoding: Option<StringEncoding>,
     state: State,
-    /// How many bytes of the CHK have been fed or skipped, which is also the file offset of the
-    /// next one.
+    /// How many bytes of the CHK have been fed, which is also the file offset of the next one.
     position: usize,
     visited_chunks: usize,
     chunks: ChunkMap,
     /// The data of every indexed chunk, one after another in the order they arrived.
     store: Vec<u8>,
+    /// What was kept of each indexed chunk that was kept sparsely.
+    sparse: SparseChunks,
+}
+
+/// What a finished parse produced, for [Chk::from_parts].
+#[derive(Debug)]
+struct Parsed {
+    store: Vec<u8>,
+    chunks: ChunkMap,
+    sparse: SparseChunks,
 }
 
 enum State {
@@ -56,7 +73,7 @@ struct Body {
     offset: usize,
     /// The length its header declares. The end of the CHK can cut it short.
     declared: usize,
-    /// How much of its data has been fed or skipped.
+    /// How much of its data has been fed.
     received: usize,
     /// Where its kept data starts in the store.
     store_offset: usize,
@@ -68,10 +85,11 @@ impl Body {
         self.declared - self.received
     }
 
-    /// The run of upcoming bytes that starts the rest of this chunk's data, capped to what's left
-    /// of it.
-    fn next_run(&self) -> Run {
-        let run = self.retention.next_run(self.received);
+    /// The run of bytes that starts the rest of this chunk's data, capped to what's left of it.
+    /// `upcoming` holds as many of the next bytes as have arrived, at least one.
+    fn next_run(&self, upcoming: &[u8]) -> Run {
+        let upcoming = &upcoming[..upcoming.len().min(self.remaining())];
+        let run = self.retention.next_run(self.received, upcoming);
         Run {
             len: run.len.min(self.remaining()),
             ..run
@@ -79,16 +97,23 @@ impl Body {
     }
 }
 
-/// What the parser does with a chunk's data. This is decided once per chunk, when its header
-/// arrives, and the walk over the chunk structure only asks it which bytes to keep, so how much of
-/// a chunk is kept can change (e.g. keeping only the parts of a huge strings chunk that hold
-/// strings) without touching the rest of the parser.
-#[derive(Clone, Copy, Debug)]
+/// Strings chunks declared longer than this are kept sparsely (see [SparseStrings]). Real maps'
+/// string tables and strings fit in far less; the chunks over this are EUD maps that keep their
+/// payload in the strings chunk, where no string reaches it. Smaller ones are kept whole, which
+/// keeps ordinary maps on the simplest path.
+pub(crate) const SPARSE_STRINGS_THRESHOLD: usize = 1 << 20;
+
+/// What the parser does with a chunk's data. The kind of retention is decided once per chunk, when
+/// its header arrives, and the walk over the chunk structure only asks it which bytes to keep and
+/// tells it which it kept, so how much of a chunk is kept can depend on the chunk's own bytes
+/// without touching the rest of the parser.
 enum Retention {
     /// Keep the first `len` bytes of the data and discard the rest.
     Prefix { len: usize },
     /// Discard all of the data.
     Discard,
+    /// Keep a large strings chunk's string table and the strings it points to.
+    Sparse(Box<SparseStrings>),
 }
 
 impl Retention {
@@ -97,6 +122,16 @@ impl Retention {
         // shorter than its type's minimum is never indexed (BW ignores those).
         if chunk_type.min_size().is_some_and(|min| declared < min) {
             return Retention::Discard;
+        }
+        let dim_size = match chunk_type {
+            ChunkType::STR => Some(2),
+            ChunkType::STRx => Some(4),
+            _ => None,
+        };
+        if let Some(dim_size) = dim_size
+            && declared > SPARSE_STRINGS_THRESHOLD
+        {
+            return Retention::Sparse(Box::new(SparseStrings::new(dim_size, declared)));
         }
         // Data past a type's maximum size isn't indexed either; whatever is shorter than it might
         // be, until the chunk ends.
@@ -107,10 +142,15 @@ impl Retention {
         }
     }
 
-    /// The run of bytes starting `received` bytes into the chunk's data. Never empty.
-    fn next_run(self, received: usize) -> Run {
+    fn is_sparse(&self) -> bool {
+        matches!(self, Retention::Sparse(_))
+    }
+
+    /// The run of bytes starting `received` bytes into the chunk's data, of which `upcoming` have
+    /// arrived. Never empty if `upcoming` isn't.
+    fn next_run(&self, received: usize, upcoming: &[u8]) -> Run {
         match self {
-            Retention::Prefix { len } if received < len => Run {
+            Retention::Prefix { len } if received < *len => Run {
                 keep: true,
                 len: len - received,
             },
@@ -118,6 +158,16 @@ impl Retention {
                 keep: false,
                 len: usize::MAX,
             },
+            Retention::Sparse(sparse) => sparse.next_run(received, upcoming),
+        }
+    }
+
+    /// Takes note of `piece`, `start` bytes into the chunk's data, having been kept. `chunk_kept`
+    /// is everything kept of the chunk so far, `piece` included.
+    fn kept(&mut self, start: usize, piece: &[u8], chunk_kept: &[u8]) -> Result<(), ChkError> {
+        match self {
+            Retention::Prefix { .. } | Retention::Discard => Ok(()),
+            Retention::Sparse(sparse) => sparse.kept(start, piece, chunk_kept),
         }
     }
 }
@@ -127,6 +177,168 @@ impl Retention {
 struct Run {
     keep: bool,
     len: usize,
+}
+
+/// Keeps only the parts of a strings chunk that strings can be read from: its table (the string
+/// count and the offsets), and each string its offsets point to, through its terminating NUL.
+/// Everything else is discarded.
+///
+/// What's kept is decided as the chunk arrives. The table comes first, so by the time it has
+/// arrived every offset is known, and from then on the bytes until the next offset are discarded
+/// in one run (unless a string is still waiting for its NUL), so the payload after the strings
+/// costs no per-byte work. Lookups need the same answers they'd get from the
+/// whole chunk (see [crate::chk::strings::RawStringsChunk]), which only ever reads offsets from
+/// the table and strings from where those point to their first NUL (or the end of the data).
+struct SparseStrings {
+    dim_size: usize,
+    declared: usize,
+    /// The end of the table: until the count arrives, just the count.
+    table_end: usize,
+    /// How many of the table's dims (the count, then the offsets) have been read.
+    dims_read: usize,
+    /// The offsets read from the table that are within the declared length, sorted once the table
+    /// is complete. Others can't be in bounds once the chunk ends.
+    offsets: Vec<u32>,
+    /// Once the table is complete, where in `offsets` the ones not yet reached start.
+    next_offset: Option<usize>,
+    /// Whether the bytes up to the next NUL belong to a string.
+    in_string: bool,
+    /// What has been kept, in the form the strings chunk data reads it in.
+    runs: Vec<KeptRun>,
+    /// How many bytes have been kept.
+    kept: usize,
+}
+
+impl SparseStrings {
+    fn new(dim_size: usize, declared: usize) -> Self {
+        Self {
+            dim_size,
+            declared,
+            table_end: dim_size,
+            dims_read: 0,
+            offsets: Vec::new(),
+            next_offset: None,
+            in_string: false,
+            runs: Vec::new(),
+            kept: 0,
+        }
+    }
+
+    fn next_run(&self, received: usize, upcoming: &[u8]) -> Run {
+        let Some(next) = self.next_offset.filter(|_| received >= self.table_end) else {
+            // All of the table is kept. (Keeping a byte at a time if the table somehow ended
+            // without being finished would still be correct, just slower.)
+            return Run {
+                keep: true,
+                len: self.table_end.saturating_sub(received).max(1),
+            };
+        };
+        let next_offset = self.offsets.get(next).map(|&offset| offset as usize);
+        if self.in_string || next_offset.is_some_and(|offset| offset <= received) {
+            // A string's bytes, through its NUL, whenever that arrives
+            let len = upcoming
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(upcoming.len(), |nul| nul + 1);
+            return Run { keep: true, len };
+        }
+        Run {
+            keep: false,
+            len: next_offset.map_or(usize::MAX, |offset| offset - received),
+        }
+    }
+
+    fn kept(&mut self, start: usize, piece: &[u8], chunk_kept: &[u8]) -> Result<(), ChkError> {
+        if piece.is_empty() {
+            return Ok(());
+        }
+        // A run ends where the last one kept does, so contiguous bytes extend it
+        let extends_last = self.runs.last().is_some_and(|last| {
+            last.start as usize + (self.kept - last.kept_offset as usize) == start
+        });
+        if !extends_last {
+            self.runs
+                .try_reserve(1)
+                .map_err(|_| allocation_error(Resource::ChkRetainedBytes, 1))?;
+            // Both fit: they're within the declared length, which is at most `i32::MAX`
+            self.runs.push(KeptRun {
+                start: start as u32,
+                kept_offset: self.kept as u32,
+            });
+        }
+        self.kept += piece.len();
+
+        match self.next_offset {
+            None => self.read_table(chunk_kept),
+            Some(next) => {
+                // Pieces of a string end at its NUL, if it has arrived
+                self.in_string = piece.last() != Some(&0);
+                // Offsets into what was just kept start strings that end where this one does
+                let end = start + piece.len();
+                let passed = self
+                    .offsets
+                    .get(next..)
+                    .unwrap_or_default()
+                    .partition_point(|&offset| (offset as usize) < end);
+                self.next_offset = Some(next + passed);
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads whatever table dims have arrived in `chunk_kept` (which is all table, from its
+    /// start), and finishes the table once all of them have.
+    fn read_table(&mut self, chunk_kept: &[u8]) -> Result<(), ChkError> {
+        let dim_size = self.dim_size;
+        while self.dims_read < self.table_end / dim_size {
+            let dim_start = self.dims_read * dim_size;
+            let Some(bytes) = chunk_kept.get(dim_start..dim_start + dim_size) else {
+                return Ok(());
+            };
+            let value = match *bytes {
+                [b0, b1] => usize::from(u16::from_le_bytes([b0, b1])),
+                [b0, b1, b2, b3] => u32::from_le_bytes([b0, b1, b2, b3]) as usize,
+                _ => return Ok(()),
+            };
+            if self.dims_read == 0 {
+                // The count. Strings are read with an index below it, and that also fit in the
+                // chunk after the count, which is all the offsets the table can have. The chunk's
+                // real length is only known when it ends, but the CHK ending can only make it
+                // shorter (and so the table shorter) than its header says.
+                let fit = (self.declared - dim_size) / dim_size;
+                self.table_end = dim_size * value.min(fit).max(1);
+            } else if value < self.declared {
+                self.offsets
+                    .try_reserve(1)
+                    .map_err(|_| allocation_error(Resource::ChkRetainedBytes, 1))?;
+                // Fits: it's below the declared length
+                self.offsets.push(value as u32);
+            }
+            self.dims_read += 1;
+        }
+        self.finish_table(chunk_kept);
+        Ok(())
+    }
+
+    /// Starts on the strings after the table, all of whose offsets are now known.
+    fn finish_table(&mut self, chunk_kept: &[u8]) {
+        self.offsets.sort_unstable();
+        let past_table = self
+            .offsets
+            .partition_point(|&offset| (offset as usize) < self.table_end);
+        // A string that starts in the table but has no NUL before its end continues past it. If
+        // any does, the one starting last does. (If the table somehow weren't all here, keeping
+        // more than needed is still correct.)
+        self.in_string = past_table
+            .checked_sub(1)
+            .and_then(|last| self.offsets.get(last))
+            .is_some_and(|&last| {
+                chunk_kept
+                    .get(last as usize..self.table_end)
+                    .is_none_or(|table_rest| !table_rest.contains(&0))
+            });
+        self.next_offset = Some(past_table);
+    }
 }
 
 impl ChkParser {
@@ -143,13 +355,11 @@ impl ChkParser {
             visited_chunks: 0,
             chunks: ChunkMap::new(),
             store: Vec::new(),
+            sparse: SparseChunks::new(),
         }
     }
 
     /// Takes the next bytes of the CHK. They can come in pieces of any size, including empty ones.
-    ///
-    /// Bytes the parser doesn't keep (see [ChkParser::skippable]) can be fed too; they're only
-    /// counted.
     pub fn feed(&mut self, mut bytes: &[u8]) -> Result<(), ChkError> {
         self.count_bytes(bytes.len())?;
         while !bytes.is_empty() {
@@ -167,11 +377,13 @@ impl ChkParser {
                     }
                 }
                 State::Body(body) => {
-                    let run = body.next_run();
+                    let run = body.next_run(bytes);
                     let len = run.len.min(bytes.len());
                     let (piece, rest) = bytes.split_at(len);
                     if run.keep {
                         retain(&mut self.store, piece, self.limits.max_chk_retained_bytes)?;
+                        let chunk_kept = self.store.get(body.store_offset..).unwrap_or_default();
+                        body.retention.kept(body.received, piece, chunk_kept)?;
                     }
                     self.advance_body(len)?;
                     bytes = rest;
@@ -181,57 +393,37 @@ impl ChkParser {
         Ok(())
     }
 
-    /// How many of the upcoming bytes the parser will ignore: it's in the data of a chunk, and
-    /// none of what's left of it until then is kept. They can be fed as usual or passed over with
-    /// [ChkParser::skip].
-    pub fn skippable(&self) -> usize {
-        match &self.state {
-            State::Header { .. } => 0,
-            State::Body(body) => {
-                let run = body.next_run();
-                if run.keep { 0 } else { run.len }
-            }
-        }
-    }
-
-    /// Passes over the next `len` bytes of the CHK without them being fed. `len` can be at most
-    /// [ChkParser::skippable], or this fails with [ChkError::SkippedTooMuch] and leaves the
-    /// parser as it was.
-    pub fn skip(&mut self, len: usize) -> Result<(), ChkError> {
-        let skippable = self.skippable();
-        if len > skippable {
-            return Err(ChkError::SkippedTooMuch {
-                requested: len,
-                skippable,
-            });
-        }
-        if len == 0 {
-            return Ok(());
-        }
-        self.count_bytes(len)?;
-        self.advance_body(len)
-    }
-
     /// Ends the CHK, returning the parsed [Chk].
     pub fn finish(self) -> Result<Chk, ChkError> {
         let str_encoding = self.str_encoding;
-        let (store, chunks) = self.finish_chunks()?;
-        Chk::from_parts(Arc::new(store), chunks, str_encoding)
+        let Parsed {
+            store,
+            chunks,
+            sparse,
+        } = self.finish_chunks()?;
+        Chk::from_parts(Arc::new(store), chunks, sparse, str_encoding)
     }
 
     /// Ends the CHK, returning the store and the chunk index pointing into it.
-    fn finish_chunks(mut self) -> Result<(Vec<u8>, ChunkMap), ChkError> {
+    fn finish_chunks(mut self) -> Result<Parsed, ChkError> {
         match std::mem::replace(&mut self.state, State::new_header()) {
             // BW only reads a header while at least 8 bytes are left, so a partial one at the end
             // is ignored
             State::Header { .. } => {}
             // A chunk whose header declares more data than the CHK has left gets whatever is left
-            State::Body(body) => self.end_chunk(&body, body.received)?,
+            State::Body(body) => {
+                let received = body.received;
+                self.end_chunk(body, received)?;
+            }
         }
         preflight_merged_chunk_sizes(&self.chunks, &self.limits)?;
         // The store grew in steps, so it can have a lot of spare capacity; a Chk can live a while
         self.store.shrink_to_fit();
-        Ok((self.store, self.chunks))
+        Ok(Parsed {
+            store: self.store,
+            chunks: self.chunks,
+            sparse: self.sparse,
+        })
     }
 
     /// Accounts for `len` more bytes of the CHK arriving, against `max_chk_bytes`.
@@ -280,6 +472,18 @@ impl ChkParser {
         };
 
         let chunk_type = ChunkType::from(tag);
+        let retention = Retention::for_chunk(chunk_type, declared);
+        // BW merges repeated strings chunks, which takes all of each one's data, but a strings
+        // chunk kept sparsely only has some of it. The reference can merge them. This is
+        // conservative about whether this chunk will be indexed: it might yet be cut too short.
+        if matches!(chunk_type, ChunkType::STR | ChunkType::STRx)
+            && !matches!(retention, Retention::Discard)
+            && let Some(earlier) = self.chunks.get(&tag)
+            && !earlier.is_empty()
+            && (retention.is_sparse() || earlier.iter().any(|chunk| chunk.sparse))
+        {
+            return Err(ChkError::NeedsRandomAccess);
+        }
         let body = Body {
             tag,
             chunk_type,
@@ -287,10 +491,10 @@ impl ChkParser {
             declared,
             received: 0,
             store_offset: self.store.len(),
-            retention: Retention::for_chunk(chunk_type, declared),
+            retention,
         };
         if declared == 0 {
-            self.end_chunk(&body, 0)
+            self.end_chunk(body, 0)
         } else {
             self.state = State::Body(body);
             Ok(())
@@ -310,7 +514,8 @@ impl ChkParser {
             let State::Body(body) = std::mem::replace(&mut self.state, State::new_header()) else {
                 return Ok(());
             };
-            self.end_chunk(&body, body.declared)?;
+            let declared = body.declared;
+            self.end_chunk(body, declared)?;
         }
         Ok(())
     }
@@ -318,7 +523,7 @@ impl ChkParser {
     /// Indexes a chunk whose data turned out to be `length` bytes long (its declared length, unless
     /// the CHK ended first), or drops whatever was kept of it if it can't be indexed. These are the
     /// rules `gather_chunk_map` applies to a chunk's length once it's clamped to the file.
-    fn end_chunk(&mut self, body: &Body, length: usize) -> Result<(), ChkError> {
+    fn end_chunk(&mut self, body: Body, length: usize) -> Result<(), ChkError> {
         let indexed_length = if length == 0 && matches!(body.chunk_type, ChunkType::Custom(_)) {
             // Empty chunks with a tag BW doesn't handle are left out of the index (see the
             // comment in `gather_chunk_map` for why)
@@ -330,12 +535,31 @@ impl ChkParser {
         };
         match indexed_length {
             Some(length) => {
+                let sparse = match body.retention {
+                    Retention::Sparse(sparse) => {
+                        let mut runs = sparse.runs;
+                        runs.shrink_to_fit();
+                        Some(SparseChunk {
+                            kept_len: sparse.kept,
+                            runs,
+                        })
+                    }
+                    Retention::Prefix { .. } | Retention::Discard => None,
+                };
                 let chunk = ChkChunk {
                     offset: body.offset,
                     length,
                     store_offset: body.store_offset,
+                    sparse: sparse.is_some(),
                 };
-                index_chunk(&mut self.chunks, body.tag, chunk, &self.limits)
+                index_chunk(&mut self.chunks, body.tag, chunk, &self.limits)?;
+                if let Some(sparse) = sparse {
+                    self.sparse
+                        .try_reserve(1)
+                        .map_err(|_| allocation_error(Resource::ChkChunks, 1))?;
+                    self.sparse.push((body.tag, sparse));
+                }
+                Ok(())
             }
             None => {
                 // Only a chunk cut short by the end of the CHK can have had data kept for it
@@ -362,7 +586,6 @@ impl Debug for ChkParser {
             .field("visited_chunks", &self.visited_chunks)
             .field("indexed_tags", &self.chunks.len())
             .field("retained_bytes", &self.store.len())
-            .field("skippable", &self.skippable())
             .finish_non_exhaustive()
     }
 }
@@ -398,20 +621,30 @@ mod tests {
     use assert_ok::assert_ok;
 
     use super::*;
-    use crate::chk::tests::{assert_same_outcome, chunk, minimal_chk_with_extra, outcome, spans};
+    use crate::chk::tests::{
+        assert_same_outcome, assert_same_strings, chunk, minimal_chk_with_extra, outcome, spans,
+        whole_buffer_limits,
+    };
     use crate::chk::{gather_chunk_map, read_chunk_data};
 
     /// Streams `data` through a parser in pieces of `piece_size`, returning its store and index.
-    fn stream(
-        data: &[u8],
-        limits: &ResourceLimits,
-        piece_size: usize,
-    ) -> Result<(Vec<u8>, ChunkMap), ChkError> {
+    fn stream(data: &[u8], limits: &ResourceLimits, piece_size: usize) -> Result<Parsed, ChkError> {
         let mut parser = ChkParser::new(None, limits);
         for piece in data.chunks(piece_size.max(1)) {
             parser.feed(piece)?;
         }
         parser.finish_chunks()
+    }
+
+    /// Streams `data` through a parser in pieces of `piece_size`, returning the [Chk].
+    fn stream_chk(
+        data: &[u8],
+        limits: &ResourceLimits,
+        piece_size: usize,
+    ) -> Result<Chk, ChkError> {
+        stream(data, limits, piece_size).and_then(|parsed| {
+            Chk::from_parts(Arc::new(parsed.store), parsed.chunks, parsed.sparse, None)
+        })
     }
 
     /// The tags of an index, sorted.
@@ -431,7 +664,14 @@ mod tests {
         for piece_size in [1, 3, 8, data.len()] {
             let context = format!("{piece_size} byte pieces");
             match (&reference, stream(data, limits, piece_size)) {
-                (Ok(expected), Ok((store, actual))) => {
+                (
+                    Ok(expected),
+                    Ok(Parsed {
+                        store,
+                        chunks: actual,
+                        ..
+                    }),
+                ) => {
                     assert_eq!(tags(&actual), tags(expected), "{context}");
                     for tag in tags(expected) {
                         assert_eq!(spans(&actual[&tag]), spans(&expected[&tag]), "{context}");
@@ -466,10 +706,7 @@ mod tests {
             &limits,
         ));
         for piece_size in [1, 7, data.len()] {
-            let actual = outcome(
-                stream(data, &limits, piece_size)
-                    .and_then(|(store, chunks)| Chk::from_parts(Arc::new(store), chunks, None)),
-            );
+            let actual = outcome(stream_chk(data, &limits, piece_size));
             assert_same_outcome(&actual, &expected, &format!("{piece_size} byte pieces"));
         }
     }
@@ -615,69 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn data_that_is_not_kept_can_be_skipped() {
-        let limits = ResourceLimits::default();
-        let base = minimal_chk_with_extra(&[]);
-        let mut ownr = [6u8; 12].to_vec();
-        ownr.extend_from_slice(&[9; 4]);
-        let rest = [
-            // Shorter than the type's minimum: none of it is kept
-            chunk(*b"SIDE", &[1; 8]),
-            // Longer than the type's maximum: the last 4 bytes aren't kept
-            chunk(*b"OWNR", &ownr),
-            chunk(*b"MASK", b"abc"),
-        ]
-        .concat();
-        let data = [base.clone(), rest.clone()].concat();
-        let expected = outcome(Chk::from_whole_buffer_with_limits(
-            data.clone(),
-            None,
-            &limits,
-        ));
-
-        let mut parser = ChkParser::new(None, &limits);
-        assert_ok!(parser.feed(&base));
-        // Nothing can be skipped in a header
-        assert_eq!(parser.skippable(), 0);
-        assert!(matches!(
-            parser.skip(1),
-            Err(ChkError::SkippedTooMuch {
-                requested: 1,
-                skippable: 0
-            })
-        ));
-        assert_ok!(parser.skip(0));
-
-        assert_ok!(parser.feed(&rest[..8]));
-        assert_eq!(parser.skippable(), 8);
-        assert!(matches!(
-            parser.skip(9),
-            Err(ChkError::SkippedTooMuch {
-                requested: 9,
-                skippable: 8
-            })
-        ));
-        // Bytes that could be skipped can be fed instead
-        assert_ok!(parser.skip(3));
-        assert_eq!(parser.skippable(), 5);
-        assert_ok!(parser.feed(&rest[11..13]));
-        assert_eq!(parser.skippable(), 3);
-        assert_ok!(parser.skip(3));
-
-        assert_ok!(parser.feed(&rest[16..24]));
-        assert_eq!(parser.skippable(), 0);
-        assert_ok!(parser.feed(&rest[24..36]));
-        assert_eq!(parser.skippable(), 4);
-        assert_ok!(parser.skip(4));
-        assert_eq!(parser.skippable(), 0);
-        assert_ok!(parser.feed(&rest[40..]));
-
-        let actual = outcome(parser.finish());
-        assert_same_outcome(&actual, &expected, "skipping");
-    }
-
-    #[test]
-    fn total_bytes_limit_counts_fed_and_skipped_bytes() {
+    fn total_bytes_limit_counts_fed_bytes() {
         let data = minimal_chk_with_extra(&chunk(*b"SIDE", &[1; 8]));
         let limits = ResourceLimits {
             max_chk_bytes: data.len() - 1,
@@ -691,7 +866,8 @@ mod tests {
 
         let mut parser = ChkParser::new(None, &limits);
         assert_ok!(parser.feed(&data[..data.len() - 8]));
-        let error = parser.skip(8).unwrap_err();
+        // The bytes of a chunk that isn't kept count all the same
+        let error = parser.feed(&data[data.len() - 8..]).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -787,7 +963,7 @@ mod tests {
             max_chk_retained_bytes: indexed,
             ..ResourceLimits::trusted()
         };
-        let (store, _) = assert_ok!(stream(&data, &limits, 7));
+        let Parsed { store, .. } = assert_ok!(stream(&data, &limits, 7));
         assert_eq!(store.len(), indexed);
         let error = Chk::from_whole_buffer_with_limits(data, None, &limits).unwrap_err();
         assert_eq!(resource(&error), Some(Resource::ChkRetainedBytes));
@@ -799,8 +975,512 @@ mod tests {
         let kept = data.len() - 8 * 4;
         data.extend(header(b"UNIx", 4168));
         data.extend_from_slice(&[1; 4000]);
-        let (store, chunks) = assert_ok!(stream(&data, &ResourceLimits::default(), 512));
+        let Parsed { store, chunks, .. } =
+            assert_ok!(stream(&data, &ResourceLimits::default(), 512));
         assert!(!chunks.contains_key(b"UNIx"));
         assert_eq!(store.len(), kept);
+    }
+
+    /// Strings chunks over [SPARSE_STRINGS_THRESHOLD], compared against the whole-buffer
+    /// reference, which keeps them whole.
+    mod sparse_strings {
+        use std::collections::HashSet;
+
+        use super::*;
+        use crate::chk::strings::{RawStringsChunk, StringId, StringsChunk};
+
+        const THRESHOLD: usize = SPARSE_STRINGS_THRESHOLD;
+
+        /// `VER `, `DIM ` and `ERA `: what a CHK needs besides a strings chunk.
+        fn chk_without_strings() -> Vec<u8> {
+            [
+                chunk(*b"VER ", &206u16.to_le_bytes()),
+                chunk(*b"DIM ", &[64, 0, 64, 0]),
+                chunk(*b"ERA ", &0u16.to_le_bytes()),
+            ]
+            .concat()
+        }
+
+        fn tag(dim: usize) -> [u8; 4] {
+            if dim == 2 { *b"STR " } else { *b"STRx" }
+        }
+
+        /// Writes `value` as a `dim`-byte table entry at index `index`, truncated to fit, if
+        /// `data` is long enough to hold it.
+        fn put_dim(data: &mut [u8], dim: usize, index: usize, value: u32) {
+            if let Some(slot) = data.get_mut(index * dim..(index + 1) * dim) {
+                slot.copy_from_slice(&value.to_le_bytes()[..dim]);
+            }
+        }
+
+        /// A strings chunk's data, `len` bytes of `filler` (with a NUL ending every `nul_every`
+        /// bytes, unless that's 0) with a table of `count` and `offsets` at its start, then each
+        /// of `strings` written at its position (possibly over the table).
+        fn strings_data(
+            dim: usize,
+            len: usize,
+            count: u32,
+            offsets: &[u32],
+            (filler, nul_every): (u8, usize),
+            strings: &[(usize, &[u8])],
+        ) -> Vec<u8> {
+            let mut data = vec![filler; len];
+            if nul_every > 0 {
+                for byte in data.iter_mut().skip(nul_every - 1).step_by(nul_every) {
+                    *byte = 0;
+                }
+            }
+            put_dim(&mut data, dim, 0, count);
+            for (i, &offset) in offsets.iter().enumerate() {
+                put_dim(&mut data, dim, i + 1, offset);
+            }
+            for &(at, bytes) in strings {
+                data[at..at + bytes.len()].copy_from_slice(bytes);
+            }
+            data
+        }
+
+        /// A CHK whose strings chunk declares `declared` bytes and has the first `present` of
+        /// `data` (the CHK ends there if that's fewer).
+        fn chk_with_strings(dim: usize, declared: usize, data: &[u8], present: usize) -> Vec<u8> {
+            assert!(present <= declared && present <= data.len());
+            [
+                chk_without_strings(),
+                header(&tag(dim), declared as i32),
+                data[..present].to_vec(),
+            ]
+            .concat()
+        }
+
+        /// Asserts that streaming `chk` in pieces of each of `piece_sizes` gives the same result
+        /// as the reference, keeping its strings chunk sparsely if `sparse`.
+        fn assert_matches_reference(
+            chk: &[u8],
+            piece_sizes: &[usize],
+            sparse: bool,
+            context: &str,
+        ) {
+            let reference =
+                Chk::from_whole_buffer_with_limits(chk.to_vec(), None, &whole_buffer_limits());
+            for &piece_size in piece_sizes {
+                let context = format!("{context}, {piece_size} byte pieces");
+                let actual = stream_chk(chk, &ResourceLimits::default(), piece_size);
+                let (actual, expected) = match (actual, &reference) {
+                    (Ok(actual), Ok(expected)) => (actual, expected),
+                    (Err(actual), Err(expected)) => {
+                        assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{context}");
+                        continue;
+                    }
+                    (actual, expected) => panic!(
+                        "{context}: got {:?}, expected {:?}",
+                        actual.err(),
+                        expected.as_ref().err()
+                    ),
+                };
+                let mut actual_index: Vec<_> = actual
+                    .chunks()
+                    .iter()
+                    .map(|(t, c)| (*t, spans(c)))
+                    .collect();
+                let mut expected_index: Vec<_> = expected
+                    .chunks()
+                    .iter()
+                    .map(|(t, c)| (*t, spans(c)))
+                    .collect();
+                actual_index.sort();
+                expected_index.sort();
+                assert_eq!(actual_index, expected_index, "{context}");
+                for (tag, chunks) in actual.chunks() {
+                    let chunk_type = ChunkType::from(tag);
+                    if matches!(chunk_type, ChunkType::STR | ChunkType::STRx) {
+                        assert_eq!(chunks[0].kept_sparsely(), sparse, "{context}");
+                        if sparse {
+                            assert_eq!(actual.chunk_data(chunk_type), None, "{context}");
+                            continue;
+                        }
+                    }
+                    assert!(
+                        actual.chunk_data(chunk_type) == expected.chunk_data(chunk_type),
+                        "{context}: {tag:?}"
+                    );
+                }
+                assert_same_strings(&actual, expected, &context);
+            }
+        }
+
+        /// A strings chunk just over the threshold with a table that has a bit of everything:
+        /// strings starting and ending in the table, one starting in the table and running past
+        /// it, overlapping and repeated strings, one pointing at a terminator, an unterminated
+        /// one at the end, and offsets at and past the declared length. Returns the declared
+        /// length, the data, and where its table ends.
+        fn kitchen_sink(dim: usize) -> (usize, Vec<u8>, usize) {
+            let declared = THRESHOLD + 64;
+            let table_end = 12 * dim;
+            let body = table_end + 100;
+            let max = if dim == 2 { 0xFFFF } else { u32::MAX };
+            let far = |extended: usize, legacy: u32| {
+                if dim == 4 { extended as u32 } else { legacy }
+            };
+            let offsets = [
+                // The second offset's own table entry: a string that ends in the table
+                dim as u32,
+                // The last table entry, which has no NUL: runs past the table into "tail"
+                (11 * dim) as u32,
+                body as u32,
+                (body + 2) as u32,
+                body as u32,
+                // The NUL after "abcdef"
+                (body + 6) as u32,
+                (body + 5000) as u32,
+                // Unterminated, to the end of the chunk (for STR, as far as a u16 reaches)
+                far(declared - 50, 60_000),
+                far(declared - 1, 65_000),
+                far(declared, 0),
+                // Past the declared length for STRx, the last u16 for STR
+                max,
+            ];
+            let data = strings_data(
+                dim,
+                declared,
+                11,
+                &offsets,
+                (b'.', 0),
+                &[
+                    (table_end, b"tail\0"),
+                    (body, b"abcdef\0"),
+                    (body + 5000, b"hello\0"),
+                    (60_000, b"mid\0"),
+                    (70_000, b"\0"),
+                ],
+            );
+            (declared, data, table_end)
+        }
+
+        #[test]
+        fn strings_chunks_over_the_threshold_are_kept_sparsely() {
+            for dim in [2, 4] {
+                let (declared, data, _) = kitchen_sink(dim);
+                let chk = chk_with_strings(dim, declared, &data, declared);
+                assert_matches_reference(&chk, &[7, 4096, chk.len()], true, &format!("{dim}"));
+
+                // Only the table and strings are kept: all of it is well under a KB, except the
+                // unterminated STR string at 65,535 (to the NUL at 70,000) and the STR strings at
+                // 60,000 and 65,000 that run into it
+                let Parsed { store, .. } =
+                    assert_ok!(stream(&chk, &ResourceLimits::default(), 4096));
+                let kept = store.len() - 8;
+                if dim == 4 {
+                    assert!(kept < 300, "{kept}");
+                } else {
+                    assert!(kept < 10_400, "{kept}");
+                }
+            }
+        }
+
+        #[test]
+        fn sparse_strings_chunks_cut_short() {
+            for dim in [2, 4] {
+                let (declared, data, table_end) = kitchen_sink(dim);
+                let body = table_end + 100;
+                let cuts = [
+                    ("inside the table", 5 * dim + 1),
+                    ("at the end of the table", table_end),
+                    ("inside a string", body + 3),
+                    ("between strings", body + 2000),
+                ];
+                for (what, present) in cuts {
+                    let chk = chk_with_strings(dim, declared, &data, present);
+                    let context = format!("{dim}, {what}");
+                    assert_matches_reference(&chk, &[1, 5, chk.len()], true, &context);
+                }
+                // Too short to be indexed at all
+                let chk = chk_with_strings(dim, declared, &data, dim - 1);
+                assert_matches_reference(&chk, &[1], true, &format!("{dim}, too short"));
+            }
+        }
+
+        #[test]
+        fn sparse_strings_chunks_with_few_or_too_many_strings() {
+            let declared = THRESHOLD + 64;
+            let nul_every_50 = (b'a', 50);
+            for dim in [2, 4] {
+                for count in [0, 1] {
+                    let data = strings_data(dim, declared, count, &[7, 8], nul_every_50, &[]);
+                    let chk = chk_with_strings(dim, declared, &data, declared);
+                    let context = format!("{dim}, count {count}");
+                    assert_matches_reference(&chk, &[4096], true, &context);
+                    let Parsed { store, .. } =
+                        assert_ok!(stream(&chk, &ResourceLimits::default(), 4096));
+                    // Just the count
+                    assert_eq!(store.len() - 8, dim, "{context}");
+                }
+            }
+
+            // More strings than the chunk has room for offsets: the table is as long as the
+            // chunk allows (for STR, a u16 count can't get there)
+            let mut seed = 1u64;
+            let offsets: Vec<u32> = (0..declared / 4 - 1)
+                .map(|_| (next(&mut seed) % (declared as u64 + 4096)) as u32)
+                .collect();
+            let data = strings_data(4, declared, u32::MAX, &offsets, nul_every_50, &[]);
+            for present in [40_000, declared] {
+                let chk = chk_with_strings(4, declared, &data, present);
+                let context = format!("count u32::MAX, {present} bytes");
+                assert_matches_reference(&chk, &[65_536], true, &context);
+            }
+        }
+
+        #[test]
+        fn only_strings_chunks_over_the_threshold_are_kept_sparsely() {
+            for dim in [2, 4] {
+                for declared in [THRESHOLD, THRESHOLD + 1] {
+                    let data = strings_data(
+                        dim,
+                        declared,
+                        3,
+                        &[100, 2000],
+                        (b'.', 0),
+                        &[(100, b"one\0"), (2000, b"two\0")],
+                    );
+                    let chk = chk_with_strings(dim, declared, &data, declared);
+                    let sparse = declared > THRESHOLD;
+                    let context = format!("{dim}, {declared}");
+                    assert_matches_reference(&chk, &[4096], sparse, &context);
+                    let Parsed { store, .. } =
+                        assert_ok!(stream(&chk, &ResourceLimits::default(), 4096));
+                    let expected = if sparse { 3 * dim + 8 } else { declared };
+                    assert_eq!(store.len() - 8, expected, "{context}");
+                }
+            }
+        }
+
+        /// xorshift64*
+        fn next(state: &mut u64) -> u64 {
+            *state ^= *state >> 12;
+            *state ^= *state << 25;
+            *state ^= *state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        #[test]
+        fn random_sparse_strings_chunks_match_the_reference() {
+            let mut seed = 0x5EED_0F57_u64;
+            let mut rng = |bound: usize| (next(&mut seed) % bound.max(1) as u64) as usize;
+            for case in 0..300 {
+                let dim = if rng(2) == 0 { 2 } else { 4 };
+                let declared = THRESHOLD + 1 + rng(8192);
+                let full = rng(4) == 0;
+                let max_count = if dim == 2 { 0xFFFF } else { u32::MAX as usize };
+                let count = match rng(10) {
+                    0 => 0,
+                    1 => 1,
+                    // Huge tables only when cut short, to keep the number of ids down
+                    2 if !full => max_count,
+                    3..=6 => 2 + rng(64),
+                    _ => 2 + rng(2000),
+                };
+                let table_end = dim * count.min((declared - dim) / dim).max(1);
+                let entries = count.saturating_sub(1).min(table_end / dim - 1);
+                let max_value = if dim == 2 { 0x10000 } else { declared + 100 };
+                let offsets: Vec<u32> = (0..entries)
+                    .map(|_| {
+                        let value = match rng(20) {
+                            0..=11 => table_end + rng(30_000),
+                            12..=14 => rng(table_end),
+                            15..=16 => declared.saturating_sub(rng(200)),
+                            17 => declared + rng(100),
+                            _ => rng(declared),
+                        };
+                        // (Wrapped rather than clamped, so a u16 table doesn't point thousands of
+                        // ids at its last offset)
+                        (value % max_value) as u32
+                    })
+                    .collect();
+                // Every id's lookup scans its string, so only a few may point into long regions
+                // without a NUL
+                let nul_every = if entries > 64 {
+                    [3, 40, 1000][rng(3)]
+                } else {
+                    [0, 3, 40, 1000, 100_000][rng(5)]
+                };
+                let filler_byte = [b'.', 0x80, 0xB0, 0xEA][rng(4)];
+                let filler = (filler_byte, nul_every);
+                // A chunk cut short only needs building as far as it goes
+                let len = if full {
+                    declared
+                } else {
+                    // Huge tables mean as many ids as the chunk has room for, each looked up
+                    // several times over
+                    let cap = if count == max_count { 30_000 } else { 100_000 };
+                    (table_end + 40_000).min(declared).min(cap)
+                };
+                let nuls: Vec<(usize, &[u8])> = (0..rng(20))
+                    .map(|_| {
+                        let at = (table_end + rng(40_000)).min(len - 1);
+                        (at, &b"\0"[..])
+                    })
+                    .collect();
+                let data = strings_data(dim, len, count as u32, &offsets, filler, &nuls);
+                let present = if full { declared } else { rng(len + 1) };
+                let chk = chk_with_strings(dim, declared, &data, present);
+                let piece_size = if full {
+                    512 + rng(65_536)
+                } else {
+                    [1 + rng(16), 17 + rng(5000), chk.len()][rng(3)]
+                };
+                let context = format!("case {case}");
+                assert_matches_reference(&chk, &[piece_size], true, &context);
+            }
+        }
+
+        #[test]
+        fn repeated_strings_chunks_with_one_kept_sparsely_need_random_access() {
+            let large = |dim: usize| {
+                let data = strings_data(
+                    dim,
+                    THRESHOLD + 10,
+                    2,
+                    &[50],
+                    (b'.', 0),
+                    &[(50, b"large\0")],
+                );
+                chunk(tag(dim), &data)
+            };
+            let small = |dim: usize| {
+                chunk(
+                    tag(dim),
+                    &strings_data(dim, 20, 2, &[8], (0, 0), &[(8, b"small\0")]),
+                )
+            };
+            for dim in [2, 4] {
+                for (what, rest) in [
+                    ("small then large", [small(dim), large(dim)].concat()),
+                    ("large then small", [large(dim), small(dim)].concat()),
+                    ("large then large", [large(dim), large(dim)].concat()),
+                ] {
+                    let data = [chk_without_strings(), rest].concat();
+                    for piece_size in [1, 4096, data.len()] {
+                        let result = stream(&data, &ResourceLimits::default(), piece_size);
+                        assert!(
+                            matches!(result, Err(ChkError::NeedsRandomAccess)),
+                            "{dim}, {what}, {piece_size}: {result:?}"
+                        );
+                    }
+                    let expected = outcome(Chk::from_whole_buffer_with_limits(
+                        data.clone(),
+                        None,
+                        &whole_buffer_limits(),
+                    ));
+                    assert!(expected.is_ok());
+                    let actual = outcome(Chk::from_bytes(data, None));
+                    assert_same_outcome(&actual, &expected, &format!("{dim}, {what}"));
+                }
+            }
+
+            // Chunks of different types don't merge, and one too short to be indexed doesn't count
+            for rest in [
+                [large(2), large(4)].concat(),
+                [header(b"STR ", 1), vec![7], large(2)].concat(),
+            ] {
+                let data = [chk_without_strings(), rest].concat();
+                assert_matches_reference(&data, &[4096], true, "no merge");
+            }
+        }
+
+        #[test]
+        fn many_ids_into_one_long_unterminated_region_stay_fast() {
+            // 200,000 ids pointing into a 1 MiB region with no NUL, which is all kept. Every
+            // string runs to the end of the chunk.
+            let count = 200_001;
+            let table_end = 4 * count;
+            let region = 1 << 20;
+            let declared = table_end + region;
+            let offsets: Vec<u32> = (1..count)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        // Short strings, for encoding detection to get through quickly
+                        declared - 1 - i % 64
+                    } else {
+                        table_end + (i * 5) % region
+                    }
+                })
+                .map(|offset| offset as u32)
+                .collect();
+            let data = strings_data(4, declared, count as u32, &offsets, (0xB0, 0), &[]);
+            let chk = chk_with_strings(4, declared, &data, declared);
+            let reference = assert_ok!(Chk::from_whole_buffer_with_limits(
+                chk.clone(),
+                None,
+                &whole_buffer_limits()
+            ));
+            let actual = assert_ok!(stream_chk(&chk, &ResourceLimits::default(), 1 << 16));
+            assert!(actual.chunks()[b"STRx"][0].kept_sparsely());
+            let (a, e) = (&actual.raw_strings, &reference.raw_strings);
+
+            // The strings are megabytes in total, so they're compared by where they start and end
+            let ids = (0..count).map(StringId);
+            let spans = |raw: &RawStringsChunk, strings: Vec<&[u8]>| -> Vec<(isize, usize)> {
+                let start = raw.get_raw_bytes(StringId(1)).unwrap().as_ptr() as isize;
+                strings
+                    .iter()
+                    .map(|s| (s.as_ptr() as isize - start, s.len()))
+                    .collect()
+            };
+            let actual_spans = spans(a, a.raw_bytes_for_ids(ids.clone()));
+            assert_eq!(actual_spans.len(), count - 1);
+            assert!(actual_spans == spans(e, e.raw_bytes_for_ids(ids)));
+
+            let even_ids: HashSet<_> = (2..count).step_by(2).map(StringId).collect();
+            let actual = StringsChunk::with_auto_encoding(Arc::clone(a), even_ids.clone());
+            let expected = StringsChunk::with_auto_encoding(Arc::clone(e), even_ids);
+            assert_eq!(actual.encoding, expected.encoding);
+        }
+
+        #[test]
+        fn retained_bytes_limit_applies_as_the_table_and_strings_are_kept() {
+            let declared = THRESHOLD + 64;
+            let data = strings_data(
+                4,
+                declared,
+                1000,
+                &[5000, 6000],
+                (b'.', 0),
+                &[(5000, &[b'x'; 100]), (5100, b"\0")],
+            );
+            let chk = chk_with_strings(4, declared, &data, declared);
+            let Parsed { store, .. } = assert_ok!(stream(&chk, &ResourceLimits::trusted(), 4096));
+            // `VER `, `DIM ` and `ERA `, the 4,000 byte table, 101 bytes of string, and the
+            // unterminated string at 6,000 to the end of the chunk
+            let kept = store.len();
+            assert_eq!(kept, 8 + 4000 + 101 + (declared - 6000));
+
+            // Short of the table, short of the strings, and exactly enough
+            for (limit, fits) in [(8 + 2000, false), (8 + 4050, false), (kept, true)] {
+                let limits = ResourceLimits {
+                    max_chk_retained_bytes: limit,
+                    ..ResourceLimits::default()
+                };
+                let mut parser = ChkParser::new(None, &limits);
+                let fed = chk.chunks(4096).try_for_each(|piece| parser.feed(piece));
+                if fits {
+                    assert_ok!(fed);
+                    assert_ok!(parser.finish());
+                } else {
+                    // It fails while being fed, not once the chunk ends
+                    let error = fed.unwrap_err();
+                    assert!(
+                        matches!(
+                            error,
+                            ChkError::ResourceLimit(ResourceLimitError::Exceeded {
+                                resource: Resource::ChkRetainedBytes,
+                                limit: l,
+                                ..
+                            }) if l == limit
+                        ),
+                        "{limit}: {error:?}"
+                    );
+                }
+            }
+        }
     }
 }

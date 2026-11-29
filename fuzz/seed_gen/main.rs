@@ -131,6 +131,7 @@ fn main() {
     write_minimap_parse_seed(&seeds_root);
     write_plan_execute_seed(&seeds_root);
     write_terrain_analyze_seeds(&seeds_root);
+    write_chk_sparse_strings_seed(&seeds_root);
 
     println!("done");
 }
@@ -1278,6 +1279,36 @@ fn write_terrain_analyze_seeds(seeds_root: &Path) {
 
     // Zero dimensions trigger the bounded from_cells error path; the trailing bytes are harmless.
     write_seed(&dir, "invalid_dimensions.bin", &[0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+/// Writes a synthetic seed for `chk_sparse_strings`: a 16-byte header choosing a `STRx` chunk
+/// just over 1 MiB with `.` filler and a NUL every 997 bytes, then the start of the chunk (a table
+/// of four strings, two right after the table, one of them EUC-KR, and two deep in the chunk),
+/// then the bytes placed 900,000 bytes in, where the deep strings are.
+fn write_chk_sparse_strings_seed(seeds_root: &Path) {
+    let dir = seeds_root.join("chk_sparse_strings");
+    fs::create_dir_all(&dir).expect("create chk_sparse_strings seed dir");
+
+    let deep = 900_000u32;
+    let mut prefix = Vec::new();
+    for dim in [5, 20, 26, deep, deep + 2] {
+        prefix.extend_from_slice(&u32::to_le_bytes(dim));
+    }
+    prefix.extend_from_slice(b"first\0");
+    prefix.extend_from_slice(b"\xC7\xD1\xB1\xDB\0");
+    let extra = b"deep string\0";
+
+    // Flags: STRx, NULs in the filler, extra bytes placed; piece size shift index 12
+    let mut seed = vec![0b1100_1011];
+    seed.extend_from_slice(&100u16.to_le_bytes()); // declared: 1 MiB + 101
+    seed.push(b'.'); // filler
+    seed.extend_from_slice(&997u16.to_le_bytes()); // a NUL every 997 bytes
+    seed.extend_from_slice(&0u32.to_le_bytes()); // not cut short
+    seed.extend_from_slice(&(prefix.len() as u16).to_le_bytes());
+    seed.extend_from_slice(&deep.to_le_bytes());
+    seed.extend_from_slice(&prefix);
+    seed.extend_from_slice(extra);
+    write_seed(&dir, "strx_table_and_deep_strings.bin", &seed);
 }
 
 fn write_seed(dir: &Path, name: &str, bytes: &[u8]) {

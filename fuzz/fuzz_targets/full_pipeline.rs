@@ -21,22 +21,24 @@ fuzz_target!(|data: &[u8]| {
         exercise_lazy_accessors(chk);
     }
 
-    // With an observer, every sector of the CHK is read instead of some being skipped, and the
-    // observer gets exactly what reading the file whole does. Reading everything only adds ways
-    // to fail (skipped sectors aren't validated), so when it succeeds, skipping must have too,
-    // with the same result.
+    // An observer changes nothing about extraction (every sector is read either way, as SC:R
+    // does), and it gets exactly what reading the file whole does.
     let mut observed = Vec::new();
-    if let Ok((chk, mpq)) = extract_chk_from_map_with(data, None, None, &limits, |piece| {
+    let observing = extract_chk_from_map_with(data, None, None, &limits, |piece| {
         observed.extend_from_slice(piece)
-    }) {
-        let Ok((skipping, _)) = &extracted else {
-            panic!("extraction failed only when it could skip sectors");
-        };
-        assert_eq!(fingerprint(&chk), fingerprint(skipping));
-        assert!(
-            mpq.read_file(CHK_PATH, None)
-                .is_ok_and(|whole| whole == observed)
-        );
+    });
+    match (&observing, &extracted) {
+        (Ok((chk, mpq)), Ok((expected, _))) => {
+            assert_eq!(fingerprint(chk), fingerprint(expected));
+            assert!(
+                mpq.read_file(CHK_PATH, None)
+                    .is_ok_and(|whole| whole == observed)
+            );
+        }
+        (Err(observing), Err(expected)) => {
+            assert_eq!(format!("{observing:?}"), format!("{expected:?}"));
+        }
+        _ => panic!("extraction succeeded only with or without an observer"),
     }
 });
 

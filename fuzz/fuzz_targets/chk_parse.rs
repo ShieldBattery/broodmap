@@ -1,7 +1,7 @@
 #![no_main]
 
 use broodmap::chk::ChkError;
-use broodmap::chk::chunk_type::ChunkType;
+use broodmap::chk::chunk_type::{ChunkTag, ChunkType};
 use broodmap::chk::strings::StringId;
 use broodmap::{Chk, ChkParser, ResourceLimits};
 use libfuzzer_sys::fuzz_target;
@@ -14,20 +14,34 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // The push parser has to agree with the whole-buffer walk it replaces, however the CHK is
-    // split up and whichever of its ignored bytes are skipped rather than fed.
+    // split up.
     let limits = ResourceLimits::default();
     match stream(data, &limits) {
         // `Chk::from_bytes` above falls back to the whole-buffer walk for these
         Err(ChkError::NeedsRandomAccess) => {}
         streamed => {
             let reference = Chk::from_whole_buffer_with_limits(data.to_vec(), None, &limits);
-            assert_eq!(fingerprint(&streamed), fingerprint(&reference));
+            // A strings chunk declared over 1 MiB is kept sparsely even when the CHK cuts it
+            // short, and has no `chunk_data` to compare; its strings are compared instead
+            let sparse_tags: Vec<_> = streamed
+                .as_ref()
+                .map(|chk| {
+                    chk.chunks()
+                        .iter()
+                        .filter(|(_, chunks)| chunks.iter().any(|c| c.kept_sparsely()))
+                        .map(|(tag, _)| *tag)
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(
+                fingerprint(&streamed, &sparse_tags),
+                fingerprint(&reference, &sparse_tags)
+            );
         }
     }
 });
 
-/// Feeds `data` to a [ChkParser] in pieces whose sizes come from the input itself, sometimes
-/// skipping bytes the parser says it will ignore instead of feeding them.
+/// Feeds `data` to a [ChkParser] in pieces whose sizes come from the input itself.
 fn stream(data: &[u8], limits: &ResourceLimits) -> Result<Chk, ChkError> {
     let mut parser = ChkParser::new(None, limits);
     let mut position = 0;
@@ -35,18 +49,6 @@ fn stream(data: &[u8], limits: &ResourceLimits) -> Result<Chk, ChkError> {
     while position < data.len() {
         let byte = sizes.next().unwrap_or(1);
         let remaining = data.len() - position;
-        let skippable = parser.skippable();
-        if byte & 0x80 != 0 && skippable > 0 {
-            // Skipping more than allowed is refused, and changes nothing
-            assert!(matches!(
-                parser.skip(skippable + 1),
-                Err(ChkError::SkippedTooMuch { .. })
-            ));
-            let len = skippable.min(remaining).min(usize::from(byte & 0x7F).max(1));
-            parser.skip(len)?;
-            position += len;
-            continue;
-        }
         let len = usize::from(byte % 61);
         if len == 0 {
             parser.feed(&[])?;
@@ -58,9 +60,13 @@ fn stream(data: &[u8], limits: &ResourceLimits) -> Result<Chk, ChkError> {
     parser.finish()
 }
 
-/// Everything a [Chk] exposes, as Debug output, or the error's. Strings are compared decoded,
-/// since `StringsChunk`'s Debug output includes the bytes it shares with the [Chk].
-fn fingerprint(result: &Result<Chk, ChkError>) -> Result<Vec<String>, String> {
+/// Everything a [Chk] exposes, as Debug output, or the error's, except the data of the chunks
+/// tagged `sparse_tags`. Strings are compared decoded, since `StringsChunk`'s Debug output
+/// includes the bytes it shares with the [Chk].
+fn fingerprint(
+    result: &Result<Chk, ChkError>,
+    sparse_tags: &[ChunkTag],
+) -> Result<Vec<String>, String> {
     let chk = result.as_ref().map_err(|e| format!("{e:?}"))?;
     let mut out = Vec::new();
     let mut index: Vec<_> = chk
@@ -72,7 +78,7 @@ fn fingerprint(result: &Result<Chk, ChkError>) -> Result<Vec<String>, String> {
         })
         .collect();
     index.sort();
-    for (tag, _) in &index {
+    for (tag, _) in index.iter().filter(|(tag, _)| !sparse_tags.contains(tag)) {
         out.push(format!("{tag:?}: {:?}", chk.chunk_data(ChunkType::from(tag))));
     }
     out.push(format!("{index:?}"));

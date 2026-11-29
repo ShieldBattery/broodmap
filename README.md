@@ -6,12 +6,14 @@ files, and offers handling for the archive format (MPQ) as well as the internal 
 
 ## Untrusted maps
 
-The default `ResourceLimits` cap files read whole out of an archive at 192 MiB and MPQ sector
+The default `ResourceLimits` cap files read whole out of an archive at 64 MiB and MPQ sector
 expansion at 500:1. A map's CHK is parsed as it streams out of the archive, keeping only the chunks
-it indexes: `max_chk_bytes` (512 MiB) bounds how much CHK data a parse processes, and
-`max_chk_retained_bytes` (192 MiB) how much of it the parsed `Chk` keeps, which is roughly what one
-parse can cost in memory. Both leave room for a real EUD map's 127.5 MB CHK (most of it EUD
-payload).
+it indexes, and of a strings chunk over 1 MiB only its string table and strings: `max_chk_bytes`
+(512 MiB) bounds how much CHK data a parse processes, and `max_chk_retained_bytes` (64 MiB) how
+much of it the parsed `Chk` keeps, which is roughly what one parse can cost in memory. A real EUD
+map's 127.5 MB CHK (most of it EUD payload in the strings chunk) keeps under 1 MiB. A CHK that
+can't be streamed (backward jump chunks, or repeated strings chunks where one is over 1 MiB) is
+read whole, so it must fit in `max_chk_retained_bytes`.
 
 Every decompression stage uses the original sector's actual byte length, including intermediate
 stages. A 4 KiB allowance preserves small sectors, and compatibility zero-padding also counts

@@ -15,7 +15,7 @@ The CLI (`broodmap-cli`) renders previews/minimaps and exports game assets for r
 
 ## Fuzzing
 
-`fuzz/` is a cargo-fuzz crate (its own workspace, nightly-only — doesn't affect the library's MSRV) with one target per parser/pipeline: `chk_parse`, `mpq_parse`, `full_pipeline`, `formats_parse`, `anim_parse`, `mainsd_parse`, `render_terrain`, `minimap_parse`, `plan_execute` (hostile deserialized `RenderPlan`s through the plan executor), `terrain_analyze` (terrain resolution, obstacle extraction/rasterization, resource-base discovery, and routes). Because parsing is lazy, targets must exercise every lazy accessor (e.g. every `Chk` field, every `MainSdAnim` entry), not just construct the top-level type.
+`fuzz/` is a cargo-fuzz crate (its own workspace, nightly-only — doesn't affect the library's MSRV) with one target per parser/pipeline: `chk_parse`, `chk_sparse_strings` (strings chunks over 1 MiB, which `-max_len` can't reach, built from the input and compared against the whole-buffer reference), `mpq_parse`, `full_pipeline`, `formats_parse`, `anim_parse`, `mainsd_parse`, `render_terrain`, `minimap_parse`, `plan_execute` (hostile deserialized `RenderPlan`s through the plan executor), `terrain_analyze` (terrain resolution, obstacle extraction/rasterization, resource-base discovery, and routes). Because parsing is lazy, targets must exercise every lazy accessor (e.g. every `Chk` field, every `MainSdAnim` entry), not just construct the top-level type.
 
 ```bash
 cargo +nightly fuzz run chk_parse fuzz/corpus/chk_parse fuzz/seeds/chk_parse -- -max_len=65536
@@ -56,7 +56,7 @@ broodmap/               Core library
 ## Architecture notes
 
 - **Entry point:** `extract_chk_from_map(map_bytes, locale, str_encoding)` returns `(Chk, Mpq)`
-- **Streaming:** The CHK is fed to `ChkParser` as it decompresses out of the MPQ; a `Chk` keeps only the data of the chunks it indexes. Backward jump chunks (`ChkError::NeedsRandomAccess`) fall back to reading it whole and walking it with `gather_chunk_map`, the reference implementation the parser is tested against
+- **Streaming:** The CHK is fed to `ChkParser` as it decompresses out of the MPQ; a `Chk` keeps only the data of the chunks it indexes. A strings chunk over 1 MiB (EUD payload) is kept sparsely: just its string table and strings, so `chunk_data` has nothing for it; the bytes in between are still fed (every sector is decompressed, as SC:R reads the whole CHK and rejects maps with corrupt sectors) but discarded in O(1) per `feed` call. Backward jump chunks and repeated strings chunks where one is sparse (`ChkError::NeedsRandomAccess`) fall back to reading the CHK whole (it must fit in `max_chk_retained_bytes`) and walking it with `gather_chunk_map`, the reference implementation the parser is tested against
 - **Lazy parsing:** Header/chunks are gathered eagerly, but terrain, units, strings, etc. are parsed on first access via `OnceLock`
 - **Multi-encoding:** Supports Latin, Korean (EUC-KR), and UTF-8 string encodings with automatic detection
 - **Parser combinators:** Uses `nom` for all binary parsing

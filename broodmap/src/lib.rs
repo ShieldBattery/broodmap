@@ -41,13 +41,11 @@ pub fn extract_chk_from_map(
 /// Extracts and parses a CHK using explicit resource limits.
 ///
 /// The CHK is parsed as it's decompressed (see [ChkParser]), so it's never held in memory whole
-/// unless its jump chunks point backwards, and sectors holding only data the parser ignores are
-/// skipped without being decompressed. [ResourceLimits::max_chk_bytes] bounds the CHK's size in
-/// place of [ResourceLimits::max_mpq_file_bytes]; when it has to be read whole, it's bounded by
+/// unless the parser can't stream it (see [chk::ChkError::NeedsRandomAccess]). Every sector is
+/// still decompressed, as SC:R reads the whole file and rejects the map if any of it is corrupt,
+/// even data it then ignores. [ResourceLimits::max_chk_bytes] bounds the CHK's size in place of
+/// [ResourceLimits::max_mpq_file_bytes]; when it has to be read whole, it's bounded by
 /// [ResourceLimits::max_chk_retained_bytes] as well.
-///
-/// A skipped sector is never decompressed, so it isn't validated either: a corrupt sector that
-/// only holds ignored data doesn't make extraction fail.
 pub fn extract_chk_from_map_with_limits<'a>(
     map_bytes: &'a [u8],
     locale: Option<u16>,
@@ -61,10 +59,9 @@ pub fn extract_chk_from_map_with_limits<'a>(
 /// the CHK to `chk_bytes` exactly once, in order, as it's decompressed. This is for callers that
 /// need something from the raw CHK (such as a hash of it) without holding all of it.
 ///
-/// Since `chk_bytes` sees every byte, no sector is skipped. If the CHK turns out to need reading
-/// whole, the rest of it is still streamed to `chk_bytes` first, then it's read again for parsing
-/// without calling `chk_bytes`. If extraction fails, `chk_bytes` may have seen only part of the
-/// CHK.
+/// If the CHK turns out to need reading whole, the rest of it is still streamed to `chk_bytes`
+/// first, then it's read again for parsing without calling `chk_bytes`. If extraction fails,
+/// `chk_bytes` may have seen only part of the CHK.
 pub fn extract_chk_from_map_with<'a>(
     map_bytes: &'a [u8],
     locale: Option<u16>,
@@ -124,15 +121,9 @@ fn read_chk(
 
     let mut needs_random_access = false;
     loop {
-        if observer.is_none()
-            && let Some(len) = file.next_sector_len()
-            && parser.skippable() >= len
-            && let Some(skipped) = file.skip_sector()
-        {
-            parser.skip(skipped)?;
-            continue;
-        }
-
+        // Every sector is decompressed, even ones holding only data the parser discards: SC:R
+        // reads the whole CHK and fails the map load if any of it can't be read.
+        //
         // The sink can't return errors, so it stops feeding at the first one and leaves it here
         let mut parse_error = None;
         let feeding = !needs_random_access;
@@ -198,6 +189,7 @@ mod tests {
     use super::*;
     use crate::chk::tests::{
         assert_same_outcome, chk_with_backward_jump, chunk, minimal_chk_with_extra, outcome,
+        whole_buffer_limits,
     };
     use crate::mpq::MpqBlockFlags;
     use crate::mpq::tests::{sectored_file, single_file_mpq, zlib_sector};
@@ -229,7 +221,8 @@ mod tests {
     #[test]
     fn observer_sees_the_whole_chk() {
         for map in [LT, LARGE_EUD_STRX] {
-            let mpq = assert_ok!(Mpq::from_bytes(map));
+            // Read whole for comparison, the 127 MB CHK is over the default file size limit
+            let mpq = assert_ok!(Mpq::from_bytes_with_limits(map, &whole_buffer_limits()));
             assert_observer_sees_the_chk(&mpq, |observer| {
                 extract_chk_from_map_with(map, None, None, &ResourceLimits::default(), observer)
                     .map(|(chk, _)| chk)
@@ -284,10 +277,10 @@ mod tests {
     }
 
     #[test]
-    fn sectors_of_ignored_data_are_skipped() {
+    fn corrupt_sectors_fail_extraction_even_if_their_data_is_ignored() {
         // 512-byte sectors. The `FORC` chunk's data runs from byte 50 to 2050, and only the first
         // 20 bytes of it are kept, so sectors 1-3 hold nothing the parser keeps. Sector 2 is
-        // corrupt, which only goes unnoticed if it's skipped.
+        // corrupt. SC:R reads the whole CHK and rejects the map, so extraction has to fail too.
         let chk = minimal_chk_with_extra(
             &[chunk(*b"FORC", &[1; 2000]), chunk(*b"MASK", &[b'a'; 300])].concat(),
         );
@@ -305,23 +298,18 @@ mod tests {
             chk.len() as u32,
             limits,
         );
-        assert!(mpq.read_file(CHK_PATH, None).is_err());
+        let expected = format!("{:?}", mpq.read_file(CHK_PATH, None).unwrap_err());
 
-        let expected = outcome(Chk::from_bytes(chk, None));
-        let actual = outcome(
-            read_chk(&mpq, None, None, &limits, None).map_err(|e| match e {
-                ChkExtractionError::ChkError(e) => e,
-                e => panic!("{e:?}"),
-            }),
-        );
-        assert_same_outcome(&actual, &expected, "skipping");
-
-        // An observer has to see every byte, so nothing is skipped for it
-        let result = read_chk(&mpq, None, None, &limits, Some(&mut |_: &[u8]| {}));
-        assert!(
-            matches!(result, Err(ChkExtractionError::MpqError(_))),
-            "{result:?}"
-        );
+        let mut observed = 0;
+        let observer: &mut dyn FnMut(&[u8]) = &mut |piece| observed += piece.len();
+        for observer in [None, Some(observer)] {
+            match read_chk(&mpq, None, None, &limits, observer) {
+                Err(ChkExtractionError::MpqError(e)) => assert_eq!(format!("{e:?}"), expected),
+                result => panic!("{result:?}"),
+            }
+        }
+        // The observer saw the sectors before the corrupt one
+        assert!((1024..2358).contains(&observed), "{observed}");
     }
 
     #[test]
