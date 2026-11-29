@@ -24,8 +24,8 @@ use broodmap_formats::{
 };
 use broodmap_render::{
     ArtPack, ArtStyle, AssetRequest, AssetTier, MemorySource, MinimapOptions, PlannedBlock,
-    PlannedSprite, RenderOptions, RenderPlan, SdCanvasSource, TerrainPlan, build_minimap_table,
-    execute_plan, render_minimap, render_terrain,
+    PlannedSprite, RenderOptions, RenderPlan, SdCanvasSource, TerrainPlan, TileRect,
+    build_minimap_table, execute_plan, render_minimap, render_terrain,
 };
 
 /// Seeds (and CHKs extracted from map seeds) larger than this are skipped.
@@ -344,6 +344,94 @@ fn write_render_terrain_seed(seeds_root: &Path) {
         .expect("seed render_terrain input should render successfully");
 
     write_seed(&dir, "checkerboard.bin", &seed);
+
+    write_filtered_terrain_seed(&dir);
+}
+
+/// Writes a second `render_terrain` seed, one whose renders are filtered and whose region sits
+/// inside the map. The checkerboard's 4px frames are never larger than the output's pixels per
+/// tile, so it only reaches the unfiltered path, where a region render can't differ from the crop
+/// of the whole-map render the target compares it with. Here an 8x8-tile map of 16px noise frames
+/// renders at 8 px/tile (a 2:1 downscale, so the filter under each region edge reads the
+/// neighbouring tile), and the region the target derives from the dimension bytes is the 3x3
+/// tiles at (1, 1).
+fn write_filtered_terrain_seed(dir: &Path) {
+    // The target's map side is `(byte % 8) + 1` and its region `byte >> 4` wide `byte % 5`.
+    const DIM_BYTE: u8 = 0x17;
+    const DIM: usize = 8;
+    const GROUPS: u16 = 4;
+    const FRAME_PX: u32 = 16;
+
+    let mut state = 0x2545_F491u32;
+    let mut noise = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+
+    // group_id is bits 4..15 of the tile ID; each group's megatile 0 is its own frame.
+    let tile_ids: Vec<u16> = (0..DIM * DIM)
+        .map(|_| (noise() % GROUPS as u32) as u16 * 16)
+        .collect();
+    let mut cv5_bytes = Vec::new();
+    for group in 0..GROUPS {
+        let mut mega_tiles = [0u16; 16];
+        mega_tiles[0] = group;
+        cv5_bytes.extend(make_cv5_entry(0, 0, mega_tiles));
+    }
+    let frames: Vec<Vec<u8>> = (0..GROUPS)
+        .map(|_| make_noise_dxt1_dds(FRAME_PX, &mut noise))
+        .collect();
+    let frame_refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+    let mut dds_bytes = make_dds_record_vr4(&frame_refs);
+
+    // Equal lengths, so the target's split lands between the two assets (see the checkerboard).
+    let target_len = cv5_bytes.len().max(dds_bytes.len());
+    cv5_bytes.resize(target_len, 0);
+    dds_bytes.resize(target_len, 0);
+
+    let mut seed = vec![DIM_BYTE, DIM_BYTE];
+    for id in &tile_ids {
+        seed.extend_from_slice(&id.to_le_bytes());
+    }
+    seed.extend(&cv5_bytes);
+    seed.extend(&dds_bytes);
+
+    // Sanity check: rendered the way the target renders it, the seed is filtered (16px frames at
+    // 8 px/tile) and its region has detail in it.
+    let terrain = TerrainTileIds {
+        width: DIM,
+        height: DIM,
+        tiles: tile_ids.iter().map(|&id| TileId(id)).collect(),
+    };
+    let mut source = MemorySource::new();
+    source.insert(AssetRequest::Cv5(Tileset::Jungle), cv5_bytes);
+    source.insert(
+        AssetRequest::TilesetDds(Tileset::Jungle, AssetTier::Sd, ArtPack::Standard),
+        dds_bytes,
+    );
+    let options = RenderOptions {
+        art_style: ArtStyle::Original,
+        max_dimension: Some(64),
+        region: Some(TileRect {
+            x: (DIM_BYTE >> 4) as u32,
+            y: (DIM_BYTE >> 4) as u32,
+            width: (DIM_BYTE % 5) as u32,
+            height: (DIM_BYTE % 5) as u32,
+        }),
+        ..Default::default()
+    };
+    let region = render_terrain(&terrain, Tileset::Jungle, &source, &options)
+        .expect("seed render_terrain input should render successfully");
+    assert_eq!((region.width, region.height), (24, 24));
+    let (texels, _) = region.data.as_chunks::<4>();
+    assert!(
+        texels.iter().any(|texel| texel != &texels[0]),
+        "the filtered seed's region should not be a flat color"
+    );
+
+    write_seed(dir, "filtered_noise.bin", &seed);
 }
 
 /// Writes a synthetic (not Blizzard-derived) seed for the `plan_execute` target: a byte string
@@ -419,6 +507,7 @@ fn write_plan_execute_seed(seeds_root: &Path) {
         width: 64,
         height: 64,
         px_per_tile: 32,
+        region: None,
         terrain: TerrainPlan {
             tileset: Tileset::Jungle,
             tier: AssetTier::Sd,
@@ -628,6 +717,28 @@ fn make_cv5_entry(group_type: u16, flags: u16, mega_tiles: [u16; 16]) -> Vec<u8>
 /// Builds a minimal valid DDS file (magic + 124-byte `DDS_HEADER`) containing a single solid-
 /// color BC1 (DXT1) block, matching `broodmap-formats/src/dds.rs`'s test header layout.
 fn make_dxt1_dds(height: u32, width: u32, color565: u16) -> Vec<u8> {
+    let mut data = dxt1_dds_header(height, width);
+
+    // A solid-color 4x4 BC1 block: color0 == color1, all indices 0.
+    data.extend_from_slice(&color565.to_le_bytes()); // color0
+    data.extend_from_slice(&color565.to_le_bytes()); // color1
+    data.extend_from_slice(&0u32.to_le_bytes()); // indices
+    data
+}
+
+/// Builds a valid `size`x`size` BC1 (DXT1) DDS file whose every block is drawn from `noise`, so
+/// neighbouring texels differ: what a resampling filter needs under it for a wrong tap to show.
+fn make_noise_dxt1_dds(size: u32, noise: &mut impl FnMut() -> u32) -> Vec<u8> {
+    let mut data = dxt1_dds_header(size, size);
+    for _ in 0..size.div_ceil(4) * size.div_ceil(4) {
+        data.extend_from_slice(&noise().to_le_bytes()); // color0, color1
+        data.extend_from_slice(&noise().to_le_bytes()); // indices
+    }
+    data
+}
+
+/// The magic and 124-byte `DDS_HEADER` of a BC1 (DXT1) DDS file, without its blocks.
+fn dxt1_dds_header(height: u32, width: u32) -> Vec<u8> {
     let mut data = Vec::with_capacity(4 + 124 + 8);
     data.extend_from_slice(b"DDS ");
     data.extend_from_slice(&124u32.to_le_bytes()); // dwSize
@@ -645,11 +756,6 @@ fn make_dxt1_dds(height: u32, width: u32, color565: u16) -> Vec<u8> {
     data.extend_from_slice(&[0u8; 16]); // bit masks
     data.extend_from_slice(&[0u8; 20]); // dwCaps..dwReserved2
     debug_assert_eq!(data.len(), 4 + 124);
-
-    // A solid-color 4x4 BC1 block: color0 == color1, all indices 0.
-    data.extend_from_slice(&color565.to_le_bytes()); // color0
-    data.extend_from_slice(&color565.to_le_bytes()); // color1
-    data.extend_from_slice(&0u32.to_le_bytes()); // indices
     data
 }
 

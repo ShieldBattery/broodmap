@@ -3,7 +3,8 @@
 use broodmap::chk::terrain::{TerrainTileIds, TileId};
 use broodmap::chk::tileset::Tileset;
 use broodmap_render::{
-    ArtPack, ArtStyle, AssetRequest, AssetTier, MemorySource, RenderOptions, render_terrain,
+    ArtPack, ArtStyle, AssetRequest, AssetTier, MemorySource, RenderOptions, TileRect,
+    render_terrain,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -64,13 +65,20 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
+    let region = TileRect {
+        x: (w_byte >> 4) as u32,
+        y: (h_byte >> 4) as u32,
+        width: (w_byte % 5) as u32,
+        height: (h_byte % 5) as u32,
+    };
+
     // Pass 1: Original style (exercises the Sd/paletted decode path directly).
     let sd_options = RenderOptions {
         art_style: ArtStyle::Original,
         max_dimension: Some(MAX_OUTPUT_DIM),
         ..Default::default()
     };
-    let _ = render_terrain(&terrain, Tileset::Jungle, &source, &sd_options);
+    render_whole_and_region(&terrain, &source, &sd_options, region);
 
     // Pass 2: default style (Remastered), still bounded by max_dimension so this stays cheap
     // even though it resolves to the Hd2 tier's DDS decode path instead.
@@ -78,5 +86,55 @@ fuzz_target!(|data: &[u8]| {
         max_dimension: Some(MAX_OUTPUT_DIM),
         ..Default::default()
     };
-    let _ = render_terrain(&terrain, Tileset::Jungle, &source, &default_options);
+    render_whole_and_region(&terrain, &source, &default_options, region);
 });
+
+/// Renders the whole map and then `region` of it (possibly hanging off the map's edges, which
+/// must clip), and checks the region render is exactly that rectangle of the whole-map render:
+/// the guarantee `RenderOptions::region` makes, whatever the asset bytes are. The two renders
+/// read the same assets, so they also have to fail together, except that a region entirely off
+/// the map renders as an empty image without reading anything.
+fn render_whole_and_region(
+    terrain: &TerrainTileIds,
+    source: &MemorySource,
+    options: &RenderOptions,
+    region: TileRect,
+) {
+    let whole = render_terrain(terrain, Tileset::Jungle, source, options);
+    let region_options = RenderOptions {
+        region: Some(region),
+        ..options.clone()
+    };
+    let part = render_terrain(terrain, Tileset::Jungle, source, &region_options);
+
+    let clipped = region.clip(terrain.width as u32, terrain.height as u32);
+    if clipped.is_empty() {
+        let part = part.expect("an empty region renders without reading any asset");
+        assert_eq!((part.width, part.height), (0, 0));
+        return;
+    }
+    let (whole, part) = match (whole, part) {
+        (Ok(whole), Ok(part)) => (whole, part),
+        (Err(_), Err(_)) => return,
+        (whole, part) => panic!(
+            "whole-map render ok: {}, region render ok: {}",
+            whole.is_ok(),
+            part.is_ok()
+        ),
+    };
+
+    let ppt = whole.width / terrain.width as u32;
+    assert_eq!(
+        (part.width, part.height),
+        (clipped.width * ppt, clipped.height * ppt)
+    );
+    let row_bytes = part.width as usize * 4;
+    for row in 0..part.height {
+        let from = ((clipped.y * ppt + row) * whole.width + clipped.x * ppt) as usize * 4;
+        let to = row as usize * row_bytes;
+        assert!(
+            part.data[to..to + row_bytes] == whole.data[from..from + row_bytes],
+            "region {region:?} row {row} differs from the whole-map render"
+        );
+    }
+}
