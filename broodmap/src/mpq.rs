@@ -495,6 +495,57 @@ fn reserve_file_output(
 /// Size of the scratch buffer decompressors write into before output is bounds-checked.
 const DECOMPRESSION_CHUNK_SIZE: usize = 4096;
 
+/// Source for compatibility padding handed to [`MpqFile::read_sector`] sinks, which receive it in
+/// pieces no larger than decompressed data.
+static ZEROS: [u8; DECOMPRESSION_CHUNK_SIZE] = [0; DECOMPRESSION_CHUNK_SIZE];
+
+/// Where file data goes as sectors produce it.
+trait FileSink {
+    /// Takes the next `data.len()` bytes of output. `remaining` is the most the producer can still
+    /// add, `data` included, so buffers can avoid growing past it.
+    fn write(&mut self, data: &[u8], remaining: usize) -> Result<(), MpqError>;
+
+    /// Takes `len` zero bytes of compatibility padding.
+    fn write_zeros(&mut self, len: usize) -> Result<(), MpqError>;
+}
+
+impl FileSink for Vec<u8> {
+    fn write(&mut self, data: &[u8], remaining: usize) -> Result<(), MpqError> {
+        // Grow only for output that was actually produced. Reserving a file's declared size up
+        // front would allocate up to the file ceiling before the first ratio check.
+        reserve_file_output(self, data.len(), remaining)?;
+        self.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn write_zeros(&mut self, len: usize) -> Result<(), MpqError> {
+        self.try_reserve(len)
+            .map_err(|_| allocation_error(Resource::MpqFileBytes, len))?;
+        // The reservation succeeded, so this can't overflow
+        self.resize(self.len() + len, 0);
+        Ok(())
+    }
+}
+
+/// Adapts a caller's closure to [FileSink], handing it every piece as it arrives.
+struct Pieces<F>(F);
+
+impl<F: FnMut(&[u8])> FileSink for Pieces<F> {
+    fn write(&mut self, data: &[u8], _remaining: usize) -> Result<(), MpqError> {
+        (self.0)(data);
+        Ok(())
+    }
+
+    fn write_zeros(&mut self, mut len: usize) -> Result<(), MpqError> {
+        while len > 0 {
+            let piece = len.min(ZEROS.len());
+            (self.0)(&ZEROS[..piece]);
+            len -= piece;
+        }
+        Ok(())
+    }
+}
+
 /// Decompresses a file sector using the algorithms it specifies. Sectors specify a mask of the
 /// algorithms that were applied to them with the first byte of their data.
 fn decompress_sector_into(
@@ -502,7 +553,7 @@ fn decompress_sector_into(
     max_output: usize,
     max_append: usize,
     max_expansion: usize,
-    output: &mut Vec<u8>,
+    output: &mut dyn FileSink,
 ) -> Result<usize, MpqError> {
     if data.len() <= 1 {
         return Err(MpqError::MalformedSectorTable);
@@ -554,14 +605,14 @@ fn decompress_with(
 }
 
 /// Receives the output of a decompressor, enforcing the per-sector output ceiling as data is
-/// produced and appending at most `max_append` bytes of it to `output`.
+/// produced and passing at most `max_append` bytes of it on to `output`.
 struct SectorOutput<'a> {
     max_output: usize,
     max_append: usize,
     max_expansion: usize,
     decompressed_len: usize,
     appended_len: usize,
-    output: &'a mut Vec<u8>,
+    output: &'a mut dyn FileSink,
 }
 
 impl<'a> SectorOutput<'a> {
@@ -569,7 +620,7 @@ impl<'a> SectorOutput<'a> {
         max_output: usize,
         max_append: usize,
         max_expansion: usize,
-        output: &'a mut Vec<u8>,
+        output: &'a mut dyn FileSink,
     ) -> Self {
         Self {
             max_output,
@@ -601,13 +652,12 @@ impl<'a> SectorOutput<'a> {
             self.max_expansion,
         )?;
 
-        let append_len = data
-            .len()
-            .min(self.max_append.saturating_sub(self.appended_len));
         let remaining = self.max_append.saturating_sub(self.appended_len);
-        reserve_file_output(self.output, append_len, remaining)?;
-        self.output.extend_from_slice(&data[..append_len]);
-        self.appended_len += append_len;
+        let append_len = data.len().min(remaining);
+        if append_len > 0 {
+            self.output.write(&data[..append_len], remaining)?;
+            self.appended_len += append_len;
+        }
         Ok(())
     }
 }
@@ -617,7 +667,7 @@ fn explode_into(
     max_output: usize,
     max_append: usize,
     max_expansion: usize,
-    output: &mut Vec<u8>,
+    output: &mut dyn FileSink,
 ) -> Result<usize, MpqError> {
     let mut sink = SectorOutput::new(max_output, max_append, max_expansion, output);
     explode_to(data, &mut sink)?;
@@ -912,7 +962,23 @@ impl<'a> Mpq<'a> {
         self.limits
     }
 
+    /// Reads a whole file out of the archive.
+    ///
+    /// This holds the entire file in memory; [Mpq::open_file] can stream it instead.
     pub fn read_file(&self, path: &str, locale: Option<u16>) -> Result<Vec<u8>, MpqError> {
+        let mut file = self.open_file(path, locale)?;
+        let mut result = Vec::new();
+        while file.read_sector_into(&mut result)? {}
+        Ok(result)
+    }
+
+    /// Opens a file in the archive for reading sector by sector, without decompressing anything
+    /// yet. See [MpqFile].
+    ///
+    /// Everything about the file that can fail without reading its sectors is checked here: the
+    /// path, its hash and block table entries, its declared size against
+    /// [ResourceLimits::max_mpq_file_bytes], its offset, and its sector offset table.
+    pub fn open_file(&self, path: &str, locale: Option<u16>) -> Result<MpqFile<'a>, MpqError> {
         if path
             .chars()
             .any(|character| u32::from(character) > u8::MAX.into())
@@ -947,120 +1013,23 @@ impl<'a> Mpq<'a> {
 
         let encryption_key = block.encryption_key(path);
         let sector_table = self.read_sector_offset_table(block, encryption_key)?;
-        let sector_size = self.header.sector_size();
 
-        let mut bytes_left = block.size as usize;
-        let mut result = Vec::new();
-        // Grow only after checking actual output. Reserving the attacker-declared file size
-        // here would allocate up to the file ceiling before the first ratio check.
-
-        // NOTE(tec27): BW is okay with file data being truncated by the end of the file, so we
-        // reproduce that handling
-        for (i, w) in sector_table.windows(2).enumerate() {
-            if bytes_left == 0 {
-                break;
-            }
-
-            let (sector_offset, next_sector_offset) = (w[0], w[1]);
-            // The sector table was validated as non-decreasing, but the difference between two
-            // entries can still exceed i32::MAX, so it has to be computed as an i64
-            let cur_sector_size = (next_sector_offset as i64 - sector_offset as i64) as usize;
-            ensure_within(
-                Resource::MpqFileBytes,
-                cur_sector_size,
-                self.limits.max_mpq_file_bytes,
-            )?;
-            // Convert to an absolute offset in the data
-            let start = if sector_offset >= 0 {
-                offset.saturating_add(sector_offset as usize)
-            } else if sector_offset >= -(offset as i32) {
-                offset - sector_offset.unsigned_abs() as usize
-            } else {
-                // Sector was before the start of the file, but BW's implementation seems to be okay
-                // with this happening, so just return what we have
-                return Err(MpqError::MalformedSectorTable);
-            };
-            // Sectors can also claim to start past the end of the file; BW tolerates truncated
-            // file data, so treat everything past the end as empty
-            let start = start.min(self.data.len());
-
-            let use_compression = cur_sector_size < sector_size && cur_sector_size < bytes_left;
-            let sector_compressed =
-                block.flags.contains(MpqBlockFlags::COMPRESSED) && use_compression;
-            let sector_imploded = block.flags.contains(MpqBlockFlags::IMPLODED) && use_compression;
-
-            let end = start.saturating_add(cur_sector_size).min(self.data.len());
-            let mut sector = Cow::from(&self.data[start..end]);
-            // Use actual input bytes, not offsets that may extend beyond EOF. Reuse this budget
-            // for every codec stage and any zero-padding; intermediate ratios must not compound.
-            let max_expansion = self.limits.mpq_sector_expansion_limit(sector.len());
-            // MPQ compressors normally expand every sector to the archive's full sector size,
-            // including the final sector; the final output is truncated to the file's declared
-            // length below. Keep that compatibility while still applying the file-wide ceiling.
-            let expected_output = sector_size.min(self.limits.max_mpq_file_bytes);
-
-            if let Some(key) = encryption_key {
-                let mut d = Decrypter::from_key_value(key.wrapping_add(i as u32));
-                sector = Cow::from(d.decrypt_bytes(sector.as_ref()));
-            }
-            let sector_output_len = if sector_compressed {
-                decompress_sector_into(
-                    sector.as_ref(),
-                    expected_output,
-                    bytes_left,
-                    max_expansion,
-                    &mut result,
-                )?
-            } else if sector_imploded {
-                explode_into(
-                    sector.as_ref(),
-                    expected_output,
-                    bytes_left,
-                    max_expansion,
-                    &mut result,
-                )?
-            } else {
-                // Some protectors add extra data past the file's stated length. Truncate it while
-                // appending to the final buffer.
-                let slice_len = sector.len().min(bytes_left);
-                reserve_file_output(&mut result, slice_len, bytes_left)?;
-                result.extend_from_slice(&sector[..slice_len]);
-                sector.len()
-            };
-
-            // BW expects that every decompression will result in sectorSize bytes of data (except,
-            // possibly, for the very last sector). This is never verified, however, which means map
-            // protection schemes can compress less data. When reading it back out, BW will always
-            // give sectorSize bytes anyway, so we need to pad the buffer in those cases.
-            let is_last_sector = i == sector_table.len() - 2;
-            if !is_last_sector && sector_output_len < sector_size {
-                ensure_within(Resource::MpqSectorExpansion, sector_size, max_expansion)?;
-                let padding = sector_size - sector_output_len;
-                let new_len =
-                    result
-                        .len()
-                        .checked_add(padding)
-                        .ok_or(ResourceLimitError::Exceeded {
-                            resource: Resource::MpqFileBytes,
-                            observed: usize::MAX,
-                            limit: self.limits.max_mpq_file_bytes,
-                        })?;
-                ensure_within(
-                    Resource::MpqFileBytes,
-                    new_len,
-                    self.limits.max_mpq_file_bytes,
-                )?;
-                result
-                    .try_reserve(padding)
-                    .map_err(|_| allocation_error(Resource::MpqFileBytes, padding))?;
-                result.resize(new_len, 0);
-                bytes_left -= sector_size.min(bytes_left);
-            } else {
-                bytes_left -= sector_output_len.min(bytes_left);
-            }
-        }
-
-        Ok(result)
+        Ok(MpqFile {
+            data: self.data,
+            limits: self.limits,
+            flags: block.flags,
+            offset,
+            encryption_key,
+            sector_table,
+            sector_size: self.header.sector_size(),
+            size: block.size as usize,
+            next_sector: 0,
+            bytes_left: block.size as usize,
+            position: 0,
+            finished: false,
+            read_buffer: Vec::new(),
+            read_buffer_pos: 0,
+        })
     }
 
     fn find_hash_table_entry(&self, path: &str, locale: Option<u16>) -> Option<&MpqHashTableEntry> {
@@ -1195,6 +1164,376 @@ impl<'a> Mpq<'a> {
                 .chain(std::iter::once(block.size as i32))
                 .collect())
         }
+    }
+}
+
+/// How a sector's stored bytes turn into file data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectorCodec {
+    Raw,
+    Compressed,
+    Imploded,
+}
+
+/// Where the next sector of an [MpqFile] is, and how to decode it.
+struct NextSector {
+    index: usize,
+    /// Absolute range of the sector's stored bytes in the archive, already clamped to its end.
+    start: usize,
+    end: usize,
+    codec: SectorCodec,
+    is_last: bool,
+    max_expansion: usize,
+}
+
+/// A file in an [Mpq], read one sector at a time. Created by [Mpq::open_file].
+///
+/// [MpqFile::read_sector] pushes each sector's output to a callback in small pieces as it is
+/// decompressed, so reading a file takes memory independent of its sector size, and
+/// [MpqFile::skip_sector] can pass over sectors without decompressing them. The [Read] impl is a
+/// convenience on top of that which buffers one sector of output at a time.
+///
+/// Everything a file produces, in order, is exactly what [Mpq::read_file] returns for it, including
+/// BW's quirks with malformed files: data truncated by the end of the archive, sectors that
+/// decompress short being zero-padded to the sector size, and so on. A file can produce more bytes
+/// than its declared [size](MpqFile::size) because of that padding.
+///
+/// Once reading a sector fails, the file is finished: the bytes the failed sector already handed
+/// out are not retracted, and later reads produce nothing.
+#[derive(Debug)]
+pub struct MpqFile<'a> {
+    data: &'a [u8],
+    limits: ResourceLimits,
+    flags: MpqBlockFlags,
+    /// Absolute offset of the file's data in the archive.
+    offset: usize,
+    encryption_key: Option<u32>,
+    sector_table: Vec<i32>,
+    sector_size: usize,
+    size: usize,
+    next_sector: usize,
+    /// How much of the declared size later sectors may still add (see `read_next_sector` for how
+    /// this is consumed, which isn't always by the number of bytes produced).
+    bytes_left: usize,
+    /// Bytes produced by or skipped over in completed sectors, including any still sitting in
+    /// `read_buffer`.
+    position: usize,
+    finished: bool,
+    /// Output of the latest sector decoded by the [Read] impl, consumed from `read_buffer_pos`.
+    read_buffer: Vec<u8>,
+    read_buffer_pos: usize,
+}
+
+impl MpqFile<'_> {
+    /// The file's size as declared by its block table entry.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// How many bytes of the file have been handed out or skipped so far, through any of the read
+    /// and skip methods.
+    pub fn position(&self) -> usize {
+        self.position - self.pending_len()
+    }
+
+    /// Decodes the next sector, handing its output to `sink` in order as it is produced.
+    ///
+    /// Decompressed data and padding arrive in pieces of at most 4 KiB, straight from the
+    /// decompressor; a sector stored uncompressed arrives as a single slice of the archive.
+    ///
+    /// Returns `Ok(true)` if a sector was read (it may have produced no bytes), or `Ok(false)` if
+    /// the file has nothing left. After an error, the bytes passed to `sink` for the failed sector
+    /// are incomplete and the file is finished.
+    ///
+    /// If the [Read] impl stopped partway through a sector, this hands out the rest of that sector
+    /// instead of reading a new one.
+    pub fn read_sector(&mut self, mut sink: impl FnMut(&[u8])) -> Result<bool, MpqError> {
+        if self.pending_len() > 0 {
+            for piece in self.read_buffer[self.read_buffer_pos..].chunks(DECOMPRESSION_CHUNK_SIZE) {
+                sink(piece);
+            }
+            self.clear_read_buffer();
+            return Ok(true);
+        }
+        self.read_sector_into(&mut Pieces(sink))
+    }
+
+    /// The exact number of bytes the next sector will produce, if that is known without
+    /// decompressing it.
+    ///
+    /// This is `Some` for:
+    /// - sectors stored uncompressed, which produce their stored bytes (clamped to what the archive
+    ///   holds and to what the file has left), plus padding up to the sector size unless they are
+    ///   the last sector.
+    /// - compressed or imploded sectors other than the last, when the file has at least a full
+    ///   sector left: anything they decompress to short of the sector size gets padded up to it,
+    ///   and more than that is an error, so on success they produce exactly one sector.
+    /// - the rest of a sector the [Read] impl stopped partway through.
+    ///
+    /// It is `None` at the end of the file, for the last sector of a compressed file (its length
+    /// is whatever its stream decodes to), for compressed sectors when the file has less than a
+    /// full sector left (output past the end isn't kept, but padding is still added), and for any
+    /// sector that reading would reject before looking at its data (resource limits, offsets out of
+    /// bounds), so that reading it reports the error.
+    pub fn next_sector_len(&self) -> Option<usize> {
+        match self.pending_len() {
+            0 => self.predict_next_sector().map(|(_, produced, _)| produced),
+            pending => Some(pending),
+        }
+    }
+
+    /// Advances past the next sector without decompressing it, if
+    /// [next_sector_len](MpqFile::next_sector_len) is `Some`, and returns that length. Otherwise
+    /// returns `None` and leaves the file as it was.
+    ///
+    /// A skipped sector's data is never decoded, so it isn't validated either: a corrupt sector
+    /// that would make [read_sector](MpqFile::read_sector) fail is skipped without error.
+    pub fn skip_sector(&mut self) -> Option<usize> {
+        let pending = self.pending_len();
+        if pending > 0 {
+            self.clear_read_buffer();
+            return Some(pending);
+        }
+        let (next, produced, consumed) = self.predict_next_sector()?;
+        self.position = self.position.saturating_add(produced);
+        self.bytes_left -= consumed.min(self.bytes_left);
+        self.next_sector = next.index + 1;
+        Some(produced)
+    }
+
+    fn pending_len(&self) -> usize {
+        self.read_buffer.len() - self.read_buffer_pos
+    }
+
+    fn clear_read_buffer(&mut self) {
+        self.read_buffer.clear();
+        self.read_buffer_pos = 0;
+    }
+
+    /// Locates the next sector, failing the same way and at the same point that reading it would.
+    fn next_sector(&self) -> Result<Option<NextSector>, MpqError> {
+        // NOTE(tec27): BW is okay with file data being truncated by the end of the file, so we
+        // reproduce that handling
+        if self.finished || self.bytes_left == 0 {
+            return Ok(None);
+        }
+        let index = self.next_sector;
+        let (Some(&sector_offset), Some(&next_sector_offset)) = (
+            self.sector_table.get(index),
+            self.sector_table.get(index + 1),
+        ) else {
+            return Ok(None);
+        };
+
+        // The sector table was validated as non-decreasing, but the difference between two
+        // entries can still exceed i32::MAX, so it has to be computed as an i64
+        let cur_sector_size = (next_sector_offset as i64 - sector_offset as i64) as usize;
+        ensure_within(
+            Resource::MpqFileBytes,
+            cur_sector_size,
+            self.limits.max_mpq_file_bytes,
+        )?;
+        // Convert to an absolute offset in the data
+        let start = if sector_offset >= 0 {
+            self.offset.saturating_add(sector_offset as usize)
+        } else if sector_offset >= -(self.offset as i32) {
+            self.offset - sector_offset.unsigned_abs() as usize
+        } else {
+            // Sector was before the start of the file
+            return Err(MpqError::MalformedSectorTable);
+        };
+        // Sectors can also claim to start past the end of the file; BW tolerates truncated file
+        // data, so treat everything past the end as empty
+        let start = start.min(self.data.len());
+        let end = start.saturating_add(cur_sector_size).min(self.data.len());
+
+        // Sectors that wouldn't shrink by being compressed are stored as-is, even in compressed
+        // files
+        let use_compression =
+            cur_sector_size < self.sector_size && cur_sector_size < self.bytes_left;
+        let codec = if self.flags.contains(MpqBlockFlags::COMPRESSED) && use_compression {
+            SectorCodec::Compressed
+        } else if self.flags.contains(MpqBlockFlags::IMPLODED) && use_compression {
+            SectorCodec::Imploded
+        } else {
+            SectorCodec::Raw
+        };
+
+        Ok(Some(NextSector {
+            index,
+            start,
+            end,
+            codec,
+            is_last: index == self.sector_table.len() - 2,
+            // Use actual input bytes, not offsets that may extend beyond EOF. Reuse this budget
+            // for every codec stage and any zero-padding; intermediate ratios must not compound.
+            max_expansion: self.limits.mpq_sector_expansion_limit(end - start),
+        }))
+    }
+
+    /// Returns the next sector, the number of bytes it will produce, and how much of `bytes_left`
+    /// it will consume, if those are known without decompressing it (see
+    /// [MpqFile::next_sector_len]).
+    fn predict_next_sector(&self) -> Option<(NextSector, usize, usize)> {
+        let next = self.next_sector().ok()??;
+        let output_len = match next.codec {
+            SectorCodec::Raw => next.end - next.start,
+            _ if next.is_last || self.bytes_left < self.sector_size => return None,
+            // A non-last compressed sector decompresses to some length d <= sector_size and keeps
+            // all of it (bytes_left >= sector_size), then gets padded by sector_size - d, so it
+            // always produces exactly sector_size. d = 0 gets there through the same padding
+            // checks as any other d < sector_size; d = sector_size skips them, but needs
+            // sector_size <= max_expansion in the decompressor anyway, so checking as if d = 0 is
+            // at worst conservative.
+            _ => 0,
+        };
+        let appended = output_len.min(self.bytes_left);
+        let len_before_padding = self.position.saturating_add(appended);
+        let padding = self
+            .padding_after(&next, output_len, len_before_padding)
+            .ok()?;
+        let consumed = if padding > 0 {
+            self.sector_size
+        } else {
+            output_len
+        };
+        Some((next, appended + padding, consumed))
+    }
+
+    /// Returns how many zero bytes have to follow a sector that decoded to `output_len` bytes,
+    /// with the file's output `file_len` bytes long before them, or the error that much padding
+    /// runs into.
+    ///
+    /// BW expects that every decompression will result in sectorSize bytes of data (except,
+    /// possibly, for the very last sector). This is never verified, however, which means map
+    /// protection schemes can compress less data. When reading it back out, BW will always give
+    /// sectorSize bytes anyway, so we need to pad the output in those cases. This applies to
+    /// sectors stored uncompressed too, which can be cut short by the end of the archive.
+    fn padding_after(
+        &self,
+        next: &NextSector,
+        output_len: usize,
+        file_len: usize,
+    ) -> Result<usize, MpqError> {
+        if next.is_last || output_len >= self.sector_size {
+            return Ok(0);
+        }
+        ensure_within(
+            Resource::MpqSectorExpansion,
+            self.sector_size,
+            next.max_expansion,
+        )?;
+        let padding = self.sector_size - output_len;
+        let new_len = file_len
+            .checked_add(padding)
+            .ok_or(ResourceLimitError::Exceeded {
+                resource: Resource::MpqFileBytes,
+                observed: usize::MAX,
+                limit: self.limits.max_mpq_file_bytes,
+            })?;
+        ensure_within(
+            Resource::MpqFileBytes,
+            new_len,
+            self.limits.max_mpq_file_bytes,
+        )?;
+        Ok(padding)
+    }
+
+    /// [MpqFile::read_sector], minus handing out what the [Read] impl has buffered.
+    fn read_sector_into(&mut self, sink: &mut dyn FileSink) -> Result<bool, MpqError> {
+        let result = self.read_next_sector(sink);
+        if !matches!(result, Ok(true)) {
+            self.finished = true;
+        }
+        result
+    }
+
+    fn read_next_sector(&mut self, sink: &mut dyn FileSink) -> Result<bool, MpqError> {
+        let Some(next) = self.next_sector()? else {
+            return Ok(false);
+        };
+        let bytes_left = self.bytes_left;
+
+        let mut sector = Cow::from(&self.data[next.start..next.end]);
+        // MPQ compressors normally expand every sector to the archive's full sector size,
+        // including the final sector; the final output is truncated to the file's declared length
+        // through `bytes_left`. Keep that compatibility while still applying the file-wide
+        // ceiling.
+        let expected_output = self.sector_size.min(self.limits.max_mpq_file_bytes);
+
+        if let Some(key) = self.encryption_key {
+            let mut d = Decrypter::from_key_value(key.wrapping_add(next.index as u32));
+            sector = Cow::from(d.decrypt_bytes(sector.as_ref()));
+        }
+        let output_len = match next.codec {
+            SectorCodec::Compressed => decompress_sector_into(
+                sector.as_ref(),
+                expected_output,
+                bytes_left,
+                next.max_expansion,
+                sink,
+            )?,
+            SectorCodec::Imploded => explode_into(
+                sector.as_ref(),
+                expected_output,
+                bytes_left,
+                next.max_expansion,
+                sink,
+            )?,
+            SectorCodec::Raw => {
+                // Some protectors add extra data past the file's stated length. Truncate it while
+                // handing it out.
+                let slice_len = sector.len().min(bytes_left);
+                if slice_len > 0 {
+                    sink.write(&sector[..slice_len], bytes_left)?;
+                }
+                sector.len()
+            }
+        };
+        // Decoders keep at most `bytes_left` of what they produce
+        self.position = self.position.saturating_add(output_len.min(bytes_left));
+
+        let padding = self.padding_after(&next, output_len, self.position)?;
+        if padding > 0 {
+            sink.write_zeros(padding)?;
+            self.position += padding;
+            // A padded sector counts as a full one against the declared size, even if part of
+            // what it decoded was cut off by `bytes_left` (which leaves the file longer than its
+            // declared size)
+            self.bytes_left -= self.sector_size.min(bytes_left);
+        } else {
+            self.bytes_left -= output_len.min(bytes_left);
+        }
+        self.next_sector += 1;
+        Ok(true)
+    }
+}
+
+impl Read for MpqFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.pending_len() == 0 {
+            let mut buffer = std::mem::take(&mut self.read_buffer);
+            buffer.clear();
+            self.read_buffer_pos = 0;
+            let result = self.read_sector_into(&mut buffer);
+            if result.is_err() {
+                // Don't serve the part of the sector produced before the error
+                buffer.clear();
+            }
+            self.read_buffer = buffer;
+            if !result.map_err(std::io::Error::other)? {
+                return Ok(0);
+            }
+        }
+
+        let pending = &self.read_buffer[self.read_buffer_pos..];
+        let len = pending.len().min(buf.len());
+        buf[..len].copy_from_slice(&pending[..len]);
+        self.read_buffer_pos += len;
+        Ok(len)
     }
 }
 
@@ -1920,39 +2259,14 @@ mod tests {
         declared_size: u32,
         limits: ResourceLimits,
     ) -> Result<Vec<u8>, MpqError> {
-        let mut data = Vec::new();
-        if flags.intersects(MpqBlockFlags::COMPRESSED | MpqBlockFlags::IMPLODED) {
+        let data = if flags.intersects(MpqBlockFlags::COMPRESSED | MpqBlockFlags::IMPLODED) {
             assert!(declared_size as usize <= 512usize << sector_size_shift);
-            data.extend_from_slice(&8u32.to_le_bytes());
-            data.extend_from_slice(&(8 + payload.len() as u32).to_le_bytes());
-        }
-        data.extend_from_slice(payload);
-        let mpq = Mpq {
-            data: &data,
-            header: MpqHeader {
-                offset: 0,
-                sector_size_shift,
-                hash_table_pos: 0,
-                block_table_pos: 0,
-                hash_table_size: 1,
-                block_table_size: 1,
-            },
-            hash_table: vec![MpqHashTableEntry {
-                hash_a: hash_str(CHK_PATH, MpqHashType::NameA),
-                hash_b: hash_str(CHK_PATH, MpqHashType::NameB),
-                locale: 0,
-                platform: 0,
-                block_index: 0,
-            }],
-            block_table: vec![MpqBlockTableEntry {
-                offset: 0,
-                compressed_size: data.len() as u32,
-                size: declared_size,
-                flags: flags | MpqBlockFlags::EXISTS,
-            }],
-            limits,
+            sectored_file(&[payload.to_vec()])
+        } else {
+            payload.to_vec()
         };
-        mpq.read_file(CHK_PATH, None)
+        single_file_mpq(&data, flags, sector_size_shift, declared_size, limits)
+            .read_file(CHK_PATH, None)
     }
 
     fn assert_expansion_limit<T>(result: Result<T, MpqError>, expected: usize) {
@@ -2199,5 +2513,429 @@ mod tests {
                 }))
             ));
         }
+    }
+
+    const TRIBE_CONTROL: &[u8] = include_bytes!("../assets/Tribe_Control_1.4.scx");
+    const LARGE_EUD_STRX: &[u8] = include_bytes!("../assets/large_eud_strx.scx");
+
+    fn stream_sectors(file: &mut MpqFile<'_>) -> Result<Vec<u8>, MpqError> {
+        let mut output = Vec::new();
+        while file.read_sector(|piece| output.extend_from_slice(piece))? {}
+        Ok(output)
+    }
+
+    fn read_one_sector(file: &mut MpqFile<'_>) -> Option<Vec<u8>> {
+        let mut output = Vec::new();
+        assert_ok!(file.read_sector(|piece| output.extend_from_slice(piece))).then_some(output)
+    }
+
+    /// Streams `path` through [MpqFile::read_sector] and [Read], asserting that both give what
+    /// [Mpq::read_file] does, errors included, and returns that.
+    fn assert_streams_like_read_file(mpq: &Mpq<'_>) -> Result<Vec<u8>, MpqError> {
+        let expected = mpq.read_file(CHK_PATH, None);
+        let streamed = mpq.open_file(CHK_PATH, None).and_then(|mut file| {
+            let output = stream_sectors(&mut file)?;
+            assert_eq!(file.position(), output.len());
+            Ok(output)
+        });
+        let read = mpq.open_file(CHK_PATH, None).and_then(|mut file| {
+            let mut output = Vec::new();
+            file.read_to_end(&mut output)
+                .map_err(|e| *assert_ok!(e.into_inner().unwrap().downcast::<MpqError>()))?;
+            Ok(output)
+        });
+        for (how, actual) in [("read_sector", streamed), ("Read", read)] {
+            match (&expected, actual) {
+                (Ok(expected), Ok(actual)) => {
+                    assert!(*expected == actual, "{how} output differs from read_file")
+                }
+                (Err(expected), Err(actual)) => {
+                    assert_eq!(format!("{expected:?}"), format!("{actual:?}"), "{how}")
+                }
+                (expected, actual) => panic!(
+                    "read_file gave {:?}, {how} gave {:?}",
+                    expected.as_ref().map(Vec::len),
+                    actual.map(|output| output.len())
+                ),
+            }
+        }
+        expected
+    }
+
+    #[rstest]
+    #[case::lt(LT)]
+    #[case::lt_offset_from_start(LT_OFFSET_FROM_START)]
+    #[case::negative(NEGATIVE_OFFSETS)]
+    #[case::imploded(IMPLODED)]
+    #[case::protected_0(PROTECTED_0)]
+    #[case::protected_1(PROTECTED_1)]
+    #[case::protected_2(PROTECTED_2)]
+    #[case::protected_3(PROTECTED_3)]
+    #[case::protected_4(PROTECTED_4)]
+    #[case::protected_5(PROTECTED_5)]
+    #[case::protected_6(PROTECTED_6)]
+    #[case::smallest(SMALLEST)]
+    #[case::ococ_bound_2(OCOC_BOUND_2)]
+    #[case::sniper_seed(SNIPER_SEED)]
+    #[case::desert_strike(DESERT_STRIKE)]
+    #[case::double_chk_in_hash_table(DOUBLE_CHK_IN_HASH_TABLE)]
+    #[case::tribe_control(TRIBE_CONTROL)]
+    fn streaming_matches_read_file(#[case] input: &[u8]) {
+        let mpq = assert_ok!(Mpq::from_bytes(input));
+        assert_ok!(assert_streams_like_read_file(&mpq));
+    }
+
+    #[test]
+    fn huge_sectors_stream_in_small_pieces() {
+        let mpq = assert_ok!(Mpq::from_bytes(LARGE_EUD_STRX));
+        let sector_size = mpq.header().sector_size();
+        assert_eq!(sector_size, 16 << 20);
+        let expected = assert_ok!(mpq.read_file(CHK_PATH, None));
+
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        assert_eq!(file.size(), expected.len());
+        let mut position = 0;
+        while assert_ok!(file.read_sector(|piece| {
+            assert!(
+                piece.len() <= DECOMPRESSION_CHUNK_SIZE,
+                "{} byte piece",
+                piece.len()
+            );
+            assert!(*piece == expected[position..position + piece.len()]);
+            position += piece.len();
+        })) {}
+        assert_eq!(position, expected.len());
+
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        let mut buffer = vec![0; 1 << 16];
+        let mut position = 0;
+        loop {
+            let len = assert_ok!(file.read(&mut buffer));
+            if len == 0 {
+                break;
+            }
+            assert!(buffer[..len] == expected[position..position + len]);
+            position += len;
+        }
+        assert_eq!(position, expected.len());
+
+        // Getting to the end of the file only takes decompressing its last sector
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        while let Some(len) = file.skip_sector() {
+            assert_eq!(len, sector_size);
+        }
+        let position = file.position();
+        assert_eq!(position, expected.len() / sector_size * sector_size);
+        assert!(assert_ok!(stream_sectors(&mut file)) == expected[position..]);
+    }
+
+    #[test]
+    fn next_sector_len_is_known_except_for_the_last_compressed_sector() {
+        let mpq = assert_ok!(Mpq::from_bytes(LT));
+        let sector_size = mpq.header().sector_size();
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        assert!(file.flags.contains(MpqBlockFlags::COMPRESSED));
+        while file.size() - file.position() > sector_size {
+            assert_eq!(file.next_sector_len(), Some(sector_size));
+            assert_eq!(
+                read_one_sector(&mut file).map(|s| s.len()),
+                Some(sector_size)
+            );
+        }
+        assert_eq!(file.next_sector_len(), None);
+        assert_eq!(file.skip_sector(), None);
+        assert!(read_one_sector(&mut file).is_some());
+        assert_eq!(file.position(), file.size());
+        assert_eq!(file.next_sector_len(), None);
+        assert_eq!(read_one_sector(&mut file), None);
+    }
+
+    #[test]
+    fn skipped_sectors_leave_reads_at_their_positions() {
+        let mpq = assert_ok!(Mpq::from_bytes(LT));
+        let expected = assert_ok!(mpq.read_file(CHK_PATH, None));
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        let mut read_any = false;
+        for sector in 0.. {
+            let position = file.position();
+            if sector % 3 != 2
+                && let Some(len) = file.skip_sector()
+            {
+                assert_eq!(file.position(), position + len);
+                continue;
+            }
+            let Some(output) = read_one_sector(&mut file) else {
+                break;
+            };
+            assert!(output[..] == expected[position..position + output.len()]);
+            assert_eq!(file.position(), position + output.len());
+            read_any = true;
+        }
+        assert!(read_any);
+        assert_eq!(file.position(), expected.len());
+    }
+
+    #[test]
+    fn position_counts_bytes_handed_out_or_skipped() {
+        let mpq = assert_ok!(Mpq::from_bytes(LT));
+        let sector_size = mpq.header().sector_size();
+        let expected = assert_ok!(mpq.read_file(CHK_PATH, None));
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        assert_eq!(file.size(), 193831);
+        assert_eq!(file.size(), expected.len());
+        assert_eq!(file.position(), 0);
+
+        // Read only buffers whole sectors, but position counts what it actually handed out
+        let mut start = [0; 10];
+        assert_ok!(file.read_exact(&mut start));
+        assert_eq!(start, expected[..10]);
+        assert_eq!(file.position(), 10);
+        // The sector methods first finish the sector Read started
+        assert_eq!(file.next_sector_len(), Some(sector_size - 10));
+        let rest = read_one_sector(&mut file);
+        assert_eq!(rest.as_deref(), Some(&expected[10..sector_size]));
+        assert_eq!(file.position(), sector_size);
+
+        assert_eq!(file.skip_sector(), Some(sector_size));
+        assert_eq!(file.position(), 2 * sector_size);
+
+        let mut middle = [0; 100];
+        assert_ok!(file.read_exact(&mut middle));
+        assert_eq!(middle, expected[2 * sector_size..2 * sector_size + 100]);
+        assert_eq!(file.position(), 2 * sector_size + 100);
+        assert_eq!(file.skip_sector(), Some(sector_size - 100));
+        assert_eq!(file.position(), 3 * sector_size);
+
+        let mut end = Vec::new();
+        assert_ok!(file.read_to_end(&mut end));
+        assert!(end == expected[3 * sector_size..]);
+        assert_eq!(file.position(), expected.len());
+    }
+
+    fn single_file_mpq(
+        data: &[u8],
+        flags: MpqBlockFlags,
+        sector_size_shift: u16,
+        declared_size: u32,
+        limits: ResourceLimits,
+    ) -> Mpq<'_> {
+        Mpq {
+            data,
+            header: MpqHeader {
+                offset: 0,
+                sector_size_shift,
+                hash_table_pos: 0,
+                block_table_pos: 0,
+                hash_table_size: 1,
+                block_table_size: 1,
+            },
+            hash_table: vec![MpqHashTableEntry {
+                hash_a: hash_str(CHK_PATH, MpqHashType::NameA),
+                hash_b: hash_str(CHK_PATH, MpqHashType::NameB),
+                locale: 0,
+                platform: 0,
+                block_index: 0,
+            }],
+            block_table: vec![MpqBlockTableEntry {
+                offset: 0,
+                compressed_size: data.len() as u32,
+                size: declared_size,
+                flags: flags | MpqBlockFlags::EXISTS,
+            }],
+            limits,
+        }
+    }
+
+    /// Lays out a compressed file's data: its sector offset table, then `sectors` as stored.
+    fn sectored_file(sectors: &[Vec<u8>]) -> Vec<u8> {
+        let mut offset = (sectors.len() as u32 + 1) * 4;
+        let mut data = offset.to_le_bytes().to_vec();
+        for sector in sectors {
+            offset += sector.len() as u32;
+            data.extend_from_slice(&offset.to_le_bytes());
+        }
+        for sector in sectors {
+            data.extend_from_slice(sector);
+        }
+        data
+    }
+
+    #[test]
+    fn uncompressed_sector_lengths_are_known() {
+        // 512-byte sectors, with the archive ending 100 bytes into the third of four
+        let contents = sample_data(1124);
+        let mpq = single_file_mpq(
+            &contents,
+            MpqBlockFlags::empty(),
+            0,
+            1700,
+            ResourceLimits::trusted(),
+        );
+        let expected = assert_ok!(assert_streams_like_read_file(&mpq));
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        // The sector cut short by the end of the archive is still padded to a full sector, and
+        // the last sector produces nothing at all
+        let mut lens = Vec::new();
+        while let Some(len) = file.next_sector_len() {
+            lens.push(len);
+            let output = read_one_sector(&mut file).expect("a sector with a known length");
+            assert_eq!(output.len(), len);
+        }
+        assert_eq!(lens, [512, 512, 512, 0]);
+        assert_eq!(file.position(), expected.len());
+        assert_eq!(expected.len(), 1536);
+        assert_eq!(read_one_sector(&mut file), None);
+
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        assert_eq!(file.skip_sector(), Some(512));
+        assert_eq!(file.skip_sector(), Some(512));
+        assert!(assert_ok!(stream_sectors(&mut file)) == expected[1024..]);
+    }
+
+    #[test]
+    fn short_compressed_sectors_are_skipped_as_full_sectors() {
+        // A protector-style file whose first sector only compresses 100 bytes; reads pad it out
+        // to the 512-byte sector size
+        let contents = sample_data(700);
+        let data = sectored_file(&[
+            sector(COMPRESSION_ZLIB, &zlib(&contents[..100])),
+            sector(COMPRESSION_ZLIB, &zlib(&contents[512..])),
+        ]);
+        let mpq = single_file_mpq(
+            &data,
+            MpqBlockFlags::COMPRESSED,
+            0,
+            700,
+            ResourceLimits::default(),
+        );
+        let expected = assert_ok!(assert_streams_like_read_file(&mpq));
+        assert_eq!(expected[..100], contents[..100]);
+        assert!(expected[100..512].iter().all(|&byte| byte == 0));
+        assert_eq!(expected[512..], contents[512..]);
+
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        assert_eq!(file.next_sector_len(), Some(512));
+        assert_eq!(file.skip_sector(), Some(512));
+        assert_eq!(file.next_sector_len(), None);
+        assert!(assert_ok!(stream_sectors(&mut file)) == expected[512..]);
+    }
+
+    #[test]
+    fn compressed_sector_length_is_unknown_when_less_than_a_sector_is_left() {
+        // An oversized first sector is stored raw and uses up most of the file's declared size;
+        // the compressed sector after it keeps only what's left of that, but is still padded
+        let contents = sample_data(1000);
+        let data = sectored_file(&[
+            contents.clone(),
+            sector(COMPRESSION_ZLIB, &zlib(&contents[..300])),
+            sector(COMPRESSION_ZLIB, &zlib(&contents[..10])),
+        ]);
+        let mpq = single_file_mpq(
+            &data,
+            MpqBlockFlags::COMPRESSED,
+            0,
+            1100,
+            ResourceLimits::default(),
+        );
+        let expected = assert_ok!(assert_streams_like_read_file(&mpq));
+        assert_eq!(expected.len(), 1000 + 100 + 212);
+
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        assert_eq!(file.skip_sector(), Some(1000));
+        assert_eq!(file.next_sector_len(), None);
+        assert_eq!(file.skip_sector(), None);
+        assert_eq!(read_one_sector(&mut file).map(|s| s.len()), Some(312));
+        // The padded sector used up the rest of the declared size, so the last sector is never read
+        assert_eq!(file.next_sector_len(), None);
+        assert_eq!(read_one_sector(&mut file), None);
+    }
+
+    #[test]
+    fn streaming_reports_the_same_limit_errors() {
+        let archive = |payload: &[u8],
+                       flags: MpqBlockFlags,
+                       shift: u16,
+                       size: u32,
+                       limits: ResourceLimits| {
+            let data = if flags == MpqBlockFlags::COMPRESSED {
+                sectored_file(&[payload.to_vec()])
+            } else {
+                payload.to_vec()
+            };
+            let mpq = single_file_mpq(&data, flags, shift, size, limits);
+            assert_streams_like_read_file(&mpq).map(|_| ())
+        };
+        let compressed = sector(COMPRESSION_ZLIB, &zlib(&sample_data(8192)));
+
+        // Ratio while decompressing
+        let no_ratio = ResourceLimits {
+            max_mpq_compression_ratio: 0,
+            ..ResourceLimits::default()
+        };
+        assert_expansion_limit(
+            archive(&compressed, MpqBlockFlags::COMPRESSED, 5, 16384, no_ratio),
+            4096,
+        );
+        // Ratio including compatibility padding
+        assert_expansion_limit(
+            archive(
+                &[7],
+                MpqBlockFlags::empty(),
+                4,
+                8193,
+                ResourceLimits::default(),
+            ),
+            4096,
+        );
+        // Per-sector output ceiling
+        let result = archive(
+            &compressed,
+            MpqBlockFlags::COMPRESSED,
+            0,
+            512,
+            ResourceLimits::trusted(),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(MpqError::ResourceLimit(ResourceLimitError::Exceeded {
+                    resource: Resource::MpqSectorOutput,
+                    limit: 512,
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+        // Declared file size, checked when opening
+        let small_files = ResourceLimits {
+            max_mpq_file_bytes: 1024,
+            ..ResourceLimits::default()
+        };
+        let result = archive(
+            &compressed,
+            MpqBlockFlags::COMPRESSED,
+            5,
+            16384,
+            small_files,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(MpqError::ResourceLimit(ResourceLimitError::Exceeded {
+                    resource: Resource::MpqFileBytes,
+                    observed: 16384,
+                    limit: 1024,
+                }))
+            ),
+            "{result:?}"
+        );
+
+        // A failed sector finishes the file
+        let data = sectored_file(&[compressed]);
+        let mpq = single_file_mpq(&data, MpqBlockFlags::COMPRESSED, 5, 16384, no_ratio);
+        let mut file = assert_ok!(mpq.open_file(CHK_PATH, None));
+        assert!(file.read_sector(|_| {}).is_err());
+        assert_eq!(file.next_sector_len(), None);
+        assert_eq!(read_one_sector(&mut file), None);
     }
 }

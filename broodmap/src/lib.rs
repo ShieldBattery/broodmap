@@ -5,7 +5,7 @@ pub mod mpq;
 pub use chk::Chk;
 pub use chk::strings::StringEncoding;
 pub use limits::{Resource, ResourceLimitError, ResourceLimits};
-pub use mpq::Mpq;
+pub use mpq::{Mpq, MpqFile};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
