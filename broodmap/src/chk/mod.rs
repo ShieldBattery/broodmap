@@ -523,6 +523,12 @@ fn preflight_merged_chunk_sizes(
 ) -> Result<(), ChkError> {
     for (tag, chunks) in chunk_map {
         let chunk_type: ChunkType = (*tag).into();
+        if chunk_data_in_place(chunk_map, chunk_type).is_some() {
+            // Nothing is merged for this tag: its data is read straight out of the CHK, which
+            // `max_chk_bytes` already bounds. Real maps do have single chunks this limit would
+            // otherwise reject, e.g. an EUD map's 120+ MB `STRx`.
+            continue;
+        }
         let merged_len = match chunk_type.multi_chunk_handling() {
             MultiChunkHandling::FullOverwrite => chunks.last().map_or(0, |chunk| chunk.length),
             MultiChunkHandling::PartialOverwrite => chunks
@@ -1389,6 +1395,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resource_limit_on_merged_bytes_ignores_chunks_read_in_place() {
+        // A lone `UNIT` chunk and the last of several `MASK` chunks are used as they are.
+        let data = [
+            chunk(*b"UNIT", b"abcdef"),
+            chunk(*b"MASK", b"ghijkl"),
+            chunk(*b"MASK", b"mnopqr"),
+        ]
+        .concat();
+        let limits = ResourceLimits {
+            max_merged_chunk_bytes: 5,
+            ..ResourceLimits::trusted()
+        };
+
+        let chunks = assert_ok!(gather_chunk_map(&data, &limits));
+        assert_eq!(
+            read_chunk_data(&data, &chunks, ChunkType::UNIT).as_deref(),
+            Some(&b"abcdef"[..])
+        );
+        assert_eq!(
+            read_chunk_data(&data, &chunks, ChunkType::MASK).as_deref(),
+            Some(&b"mnopqr"[..])
+        );
+    }
+
     /// Whether the strings chunk is read out of the CHK's own bytes instead of a copy of them.
     fn strings_are_read_in_place(chk: &Chk) -> bool {
         let strings = chk.raw_strings.data.read_str_bytes(0);
@@ -1407,6 +1438,32 @@ mod tests {
         let chk = assert_ok!(Chk::from_bytes(data, None));
         assert!(!strings_are_read_in_place(&chk));
         assert_eq!(chk.raw_strings.data.read_str_bytes(4), b"a");
+    }
+
+    const LARGE_EUD_STRX: &[u8] = include_bytes!("../../assets/large_eud_strx.scx");
+
+    #[test]
+    fn eud_map_with_a_huge_strings_chunk_parses_under_default_limits() {
+        // 랜능크 하제 v2.1.3, a 5 MB `.scx` with a 127 MB CHK. Nearly all of that is one `STRx`
+        // chunk: 31 KB of strings, then the map's EUD payload.
+        let (chk, _mpq) = assert_ok!(crate::extract_chk_from_map(LARGE_EUD_STRX, None, None));
+        assert_eq!(chk.data().len(), 127_455_624);
+        assert_eq!(
+            chk.chunks()[b"STRx"].as_slice(),
+            [ChkChunk {
+                offset: 266_900,
+                length: 127_188_716
+            }]
+        );
+        // Copying the chunk out would double what parsing this map costs.
+        assert!(strings_are_read_in_place(&chk));
+
+        assert!(chk.uses_eud());
+        assert_eq!(assert_ok!(chk.placed_units()).len(), 194);
+        assert_eq!(
+            assert_ok!(chk.scenario_props()).name.as_deref(),
+            Some("랜능크 \u{4}하제 v2.1.3")
+        );
     }
 
     /// Builds the minimal set of chunks required for [`Chk::from_bytes`] to succeed (`VER `,
