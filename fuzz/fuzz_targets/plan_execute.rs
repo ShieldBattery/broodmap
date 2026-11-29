@@ -15,9 +15,20 @@ use libfuzzer_sys::fuzz_target;
 /// block drawing. A hostile `region` (anywhere, any size, including off the map) exercises the
 /// region path: the executor must clip it to the map.
 ///
-/// Work stays bounded by construction, alternating between the two clamp regimes: small tile
+/// Output stays bounded by construction, alternating between the two clamp regimes: small tile
 /// dims with an arbitrary (clamped-to-128) `px_per_tile`, or arbitrary (clamped-to-256) tile
 /// dims with a tiny `px_per_tile` — each at most a few MB of output.
+///
+/// The executor's work follows the tiles it draws rather than the output, though: terrain is
+/// composited at the art's own tile size (up to 128px) before it's scaled down, so a whole
+/// 256x256 map is a billion native pixels however small `px_per_tile` is. That's bounded, but half
+/// a minute per input under a sanitizer, which left this target a handful of runs a second. Plans
+/// that draw more than [`MAX_DRAWN_TILES`] aren't executed. That still lets one hostile dimension
+/// through beside a small one (a full-width row of a map is 256 tiles) and a hostile region that
+/// clips down to a few tiles.
+const MAX_DRAWN_TILES: u32 = 256;
+/// The executor's own clamp on a plan's map dimensions.
+const MAX_MAP_DIM: u32 = 256;
 const MAX_SMALL_DIM: u16 = 8;
 const MAX_MEGATILES: usize = 64;
 const MAX_SPRITES: usize = 8;
@@ -77,6 +88,14 @@ fuzz_target!(|data: &[u8]| {
             (carver.u8() % 4) as u32,
         )
     };
+
+    let (drawn_w, drawn_h) = (map_w.min(MAX_MAP_DIM), map_h.min(MAX_MAP_DIM));
+    let drawn = region
+        .unwrap_or(TileRect::full(drawn_w, drawn_h))
+        .clip(drawn_w, drawn_h);
+    if drawn.width * drawn.height > MAX_DRAWN_TILES {
+        return;
+    }
 
     let tier = match carver.u8() % 3 {
         0 => AssetTier::Sd,
