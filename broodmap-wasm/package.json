@@ -1,6 +1,6 @@
 {
   "name": "@shieldbattery/broodmap",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "WebAssembly bindings for broodmap: StarCraft: Brood War map summaries, previews and terrain analysis",
   "main": "./node-entry.js",
