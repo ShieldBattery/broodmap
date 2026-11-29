@@ -1371,6 +1371,26 @@ mod tests {
         );
     }
 
+    const TRIBE_CONTROL: &[u8] = include_bytes!("../../assets/Tribe_Control_1.4.scx");
+
+    #[test]
+    fn map_with_zeroed_sections_parses_under_default_limits() {
+        // The map behind `zeroed_section_is_not_indexed`: its `TILE` and `UPUS` sections are
+        // zeroed, which reads as 16,394 empty chunks tagged `\0\0\0\0`.
+        let (chk, _mpq) = assert_ok!(crate::extract_chk_from_map(TRIBE_CONTROL, None, None));
+        assert_eq!((chk.width(), chk.height()), (256, 256));
+        // Only the two zero-tagged chunks that have data (4 and 1,024 bytes) are indexed.
+        let zero_tagged: Vec<usize> = chk.chunks()[b"\0\0\0\0"]
+            .iter()
+            .map(|chunk| chunk.length)
+            .collect();
+        assert_eq!(zero_tagged, [4, 1024]);
+
+        assert_eq!(assert_ok!(chk.terrain()).tiles.len(), 256 * 256);
+        assert_eq!(assert_ok!(chk.placed_units()).len(), 358);
+        assert_eq!(assert_ok!(chk.raw_triggers()).len(), 459);
+    }
+
     #[test]
     fn unknown_chunks_with_data_are_indexed() {
         let data = [
