@@ -201,6 +201,11 @@ impl Chk {
     }
 
     /// Returns the validated chunk index gathered while constructing this CHK.
+    ///
+    /// This is not a list of every chunk header in the file. Chunks shorter than their type's
+    /// minimum size are left out, as are empty chunks with a tag this crate has no handling for:
+    /// BW ignores those, they hold no data, and a zeroed-out region of a protected map reads as
+    /// thousands of them.
     pub fn chunks(&self) -> &ChunkMap {
         &self.chunks
     }
@@ -459,6 +464,29 @@ fn gather_chunk_map(data: &[u8], limits: &ResourceLimits) -> Result<ChunkMap, Ch
         if length >= 0 {
             let chunk_type: ChunkType = tag.into();
             let length = (length as usize).min(data.len() - offset);
+
+            if length == 0 && matches!(chunk_type, ChunkType::Custom(_)) {
+                // Intentionally not indexed: an empty chunk with a tag we have no handling for.
+                // BW skips any tag it doesn't recognize, so these never affect how a map loads,
+                // and with no data there is nothing for a caller to read out of them either.
+                //
+                // They are common, though: 8 zero bytes read as an empty chunk tagged
+                // `\0\0\0\0`, so a protector that zeroes editor-only sections in place (header
+                // and all) turns each one into a long run of them. A 256x256 `TILE` section alone
+                // becomes 16,385. Indexing those would cost an allocation per map and count them
+                // against `max_chk_chunks_per_tag` for no benefit.
+                //
+                // This means `Chk::chunks()` does not list every header in the file. Empty chunks
+                // with a known tag are still indexed, since e.g. an empty last chunk replaces
+                // earlier ones for `FullOverwrite` types, as are unknown chunks that have data.
+                //
+                // Skipping the `by_offset` entry as well is safe: if a jump chunk brings us back
+                // here, re-reading the header advances by the same 8 bytes the entry would have.
+                // The visit is still counted towards `max_chk_chunks` above, which is what bounds
+                // the work a file can demand by jumping back over a run of these.
+                continue;
+            }
+
             let min_size = chunk_type.min_size().unwrap_or(length);
             let max_size = chunk_type.max_size().unwrap_or(length);
 
@@ -619,13 +647,21 @@ fn read_chunk_data<'a>(
                     .last()
                     .map(|c| Cow::Borrowed(&data[c.offset..c.offset + c.length])),
                 MultiChunkHandling::PartialOverwrite => {
+                    // Each chunk overwrites the start of the result, for as long as the chunk is,
+                    // so every byte ends up coming from the last chunk long enough to reach it.
+                    // Walking the chunks backwards and taking only the part that no later chunk
+                    // reaches gives the same result while writing each byte once. Applying them
+                    // in order instead copies every chunk in full, and jump chunks let a file
+                    // overlap tens of thousands of chunks that each span most of its data.
                     let max_length = chunks.iter().fold(0, |acc, c| acc.max(c.length));
-                    let mut result = vec![0; max_length];
-                    for chunk in chunks {
-                        // We have to chop the slice down to the length of this chunk first, so that
-                        // copy_from_slice doesn't panic
-                        let result = &mut result[..chunk.length];
-                        result.copy_from_slice(&data[chunk.offset..chunk.offset + chunk.length]);
+                    let mut result = Vec::with_capacity(max_length);
+                    for chunk in chunks.iter().rev() {
+                        let covered = result.len();
+                        if chunk.length > covered {
+                            result.extend_from_slice(
+                                &data[chunk.offset + covered..chunk.offset + chunk.length],
+                            );
+                        }
                     }
                     Some(Cow::Owned(result))
                 }
@@ -1359,6 +1395,150 @@ mod tests {
                 limit: 2,
             })
         ));
+    }
+
+    #[test]
+    fn zeroed_section_is_not_indexed() {
+        // A released map (Tribe Control 1.4) was run through a protector that zeroes editor-only
+        // sections in place, header included. Its 256x256 `TILE` section reads as 16,385 empty
+        // chunks tagged `\0\0\0\0`, one more than the per-tag limit used to allow.
+        let zeroed_tile = vec![0u8; 8 + 256 * 256 * 2];
+        let data = [chunk(*b"IVER", &[]), zeroed_tile, chunk(*b"MASK", b"abc")].concat();
+        let limits = ResourceLimits {
+            max_chk_chunks_per_tag: 1,
+            ..ResourceLimits::default()
+        };
+
+        let sections = assert_ok!(gather_chunk_map(&data, &limits));
+        assert!(!sections.contains_key(b"\0\0\0\0"));
+        // Empty chunks with a known tag are still indexed, as is whatever follows the zeroes.
+        assert_eq!(sections[b"IVER"].len(), 1);
+        assert_eq!(
+            read_chunk_data(&data, &sections, ChunkType::MASK).as_deref(),
+            Some(&b"abc"[..])
+        );
+    }
+
+    const TRIBE_CONTROL: &[u8] = include_bytes!("../../assets/Tribe_Control_1.4.scx");
+
+    #[test]
+    fn map_with_zeroed_sections_parses_under_default_limits() {
+        // The map behind `zeroed_section_is_not_indexed`: its `TILE` and `UPUS` sections are
+        // zeroed, which reads as 16,394 empty chunks tagged `\0\0\0\0`.
+        let (chk, _mpq) = assert_ok!(crate::extract_chk_from_map(TRIBE_CONTROL, None, None));
+        assert_eq!((chk.width(), chk.height()), (256, 256));
+        // Only the two zero-tagged chunks that have data (4 and 1,024 bytes) are indexed.
+        let zero_tagged: Vec<usize> = chk.chunks()[b"\0\0\0\0"]
+            .iter()
+            .map(|chunk| chunk.length)
+            .collect();
+        assert_eq!(zero_tagged, [4, 1024]);
+
+        assert_eq!(assert_ok!(chk.terrain()).tiles.len(), 256 * 256);
+        assert_eq!(assert_ok!(chk.placed_units()).len(), 358);
+        assert_eq!(assert_ok!(chk.raw_triggers()).len(), 459);
+    }
+
+    #[test]
+    fn unknown_chunks_with_data_are_indexed() {
+        let data = [
+            chunk(*b"\0\0\0\0", &[]),
+            chunk(*b"\0\0\0\0", b"a"),
+            chunk(*b"WHAT", &[]),
+            chunk(*b"WHAT", b"bc"),
+        ]
+        .concat();
+
+        let sections = assert_ok!(gather_chunk_map(&data, &ResourceLimits::default()));
+        assert_eq!(
+            sections[b"\0\0\0\0"].as_slice(),
+            [ChkChunk {
+                offset: 16,
+                length: 1
+            }]
+        );
+        assert_eq!(
+            sections[b"WHAT"].as_slice(),
+            [ChkChunk {
+                offset: 33,
+                length: 2
+            }]
+        );
+    }
+
+    #[test]
+    fn skipped_empty_chunks_count_as_visits() {
+        let data = chunk(*b"\0\0\0\0", &[]).repeat(3);
+        let limits = ResourceLimits {
+            max_chk_chunks: 2,
+            ..ResourceLimits::trusted()
+        };
+
+        let error = gather_chunk_map(&data, &limits).unwrap_err();
+        assert!(matches!(
+            error,
+            ChkError::ResourceLimit(ResourceLimitError::Exceeded {
+                resource: Resource::ChkChunks,
+                observed: 3,
+                limit: 2,
+            })
+        ));
+    }
+
+    #[test]
+    fn jumping_back_over_skipped_empty_chunks_terminates() {
+        // Two empty unknown chunks, then a jump back to the start. They have no `by_offset` entry,
+        // so the second pass re-reads them and then steps over the (already seen) jump chunk.
+        let mut data = chunk(*b"\0\0\0\0", &[]).repeat(2);
+        data.extend_from_slice(b"JUMP");
+        data.extend_from_slice(&(-24i32).to_le_bytes());
+        data.extend(chunk(*b"MASK", b"abc"));
+
+        let sections = assert_ok!(gather_chunk_map(&data, &ResourceLimits::default()));
+        assert_eq!(sections.len(), 1);
+        assert_eq!(
+            read_chunk_data(&data, &sections, ChunkType::MASK).as_deref(),
+            Some(&b"abc"[..])
+        );
+    }
+
+    #[test]
+    fn default_limits_accept_as_many_chunks_for_one_tag_as_in_total() {
+        let limits = ResourceLimits::default();
+        let data = chunk(*b"WHAT", b"a").repeat(limits.max_chk_chunks);
+
+        let sections = assert_ok!(gather_chunk_map(&data, &limits));
+        assert_eq!(sections[b"WHAT"].len(), limits.max_chk_chunks);
+    }
+
+    #[test]
+    fn partial_overwrite_keeps_the_last_chunk_to_reach_each_byte() {
+        let data = [
+            chunk(*b"MTXM", b"aaaaa"),
+            chunk(*b"MTXM", b"bb"),
+            chunk(*b"MTXM", b"ccccccc"),
+            chunk(*b"MTXM", b"ddd"),
+            chunk(*b"MTXM", b""),
+            chunk(*b"MTXM", b"e"),
+        ]
+        .concat();
+
+        let sections = assert_ok!(gather_chunk_map(&data, &ResourceLimits::default()));
+        assert_eq!(
+            read_chunk_data(&data, &sections, ChunkType::MTXM).as_deref(),
+            Some(&b"eddcccc"[..])
+        );
+    }
+
+    #[test]
+    fn partial_overwrite_keeps_an_earlier_longer_chunks_tail() {
+        let data = [chunk(*b"MTXM", b"aaaaa"), chunk(*b"MTXM", b"bb")].concat();
+
+        let sections = assert_ok!(gather_chunk_map(&data, &ResourceLimits::default()));
+        assert_eq!(
+            read_chunk_data(&data, &sections, ChunkType::MTXM).as_deref(),
+            Some(&b"bbaaa"[..])
+        );
     }
 
     #[test]
