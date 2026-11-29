@@ -242,8 +242,7 @@ pub fn plan_preview(
             // Only what can reach the region is planned (and so only its art is in the
             // manifest); `execute_plan` would cull the rest at draw time by the same test.
             let viewport = Viewport::of(region, ppt);
-            let zoom = ppt as f32 / LOGICAL_PX_PER_TILE;
-            drawables.retain(|d| could_possibly_be_visible(d.x, d.y, viewport, zoom));
+            drawables.retain(|d| could_possibly_be_visible(d.x, d.y, viewport));
         }
         for drawable in &drawables {
             planned_sprites.push(PlannedSprite {
@@ -414,7 +413,6 @@ pub fn execute_plan(
         source,
     )?;
 
-    let zoom = ppt as f32 / LOGICAL_PX_PER_TILE;
     let viewport = Viewport::of(region, ppt);
     // An empty sprite list skips the overlay entirely (in particular, the SD `mainSD.anim`
     // bundle is never fetched), matching the direct render path's behavior for unit-less maps.
@@ -427,11 +425,10 @@ pub fn execute_plan(
             source,
             plan.unit_tier,
             plan.unit_pack,
-            zoom,
         );
     }
 
-    draw_planned_blocks(&mut image, viewport, &plan.blocks, zoom);
+    draw_planned_blocks(&mut image, viewport, &plan.blocks);
 
     Ok(image)
 }
@@ -559,8 +556,7 @@ pub fn required_preview_graphics(
             return Vec::new();
         }
         let viewport = Viewport::of(region, ppt);
-        let zoom = ppt as f32 / LOGICAL_PX_PER_TILE;
-        drawables.retain(|d| could_possibly_be_visible(d.x, d.y, viewport, zoom));
+        drawables.retain(|d| could_possibly_be_visible(d.x, d.y, viewport));
     }
 
     let mut seen = Vec::new();
@@ -1110,6 +1106,8 @@ struct Viewport {
     y: i32,
     width: u32,
     height: u32,
+    /// The whole-map image's output pixels per map tile.
+    ppt: u32,
 }
 
 impl Viewport {
@@ -1121,14 +1119,21 @@ impl Viewport {
             y: (region.y * ppt) as i32,
             width: region.width * ppt,
             height: region.height * ppt,
+            ppt,
         }
+    }
+
+    /// Output pixels per logical pixel.
+    fn zoom(self) -> f32 {
+        self.ppt as f32 / LOGICAL_PX_PER_TILE
     }
 }
 
 /// Conservative, position-only visibility test applied before a drawable's `.anim` is fetched:
 /// `false` only when the drawable's placed position is so far outside the viewport that no frame,
 /// however large a real one could plausibly be, could reach back onto it.
-fn could_possibly_be_visible(x: i32, y: i32, viewport: Viewport, zoom: f32) -> bool {
+fn could_possibly_be_visible(x: i32, y: i32, viewport: Viewport) -> bool {
+    let zoom = viewport.zoom();
     let margin = (MAX_PLAUSIBLE_SPRITE_HALF_EXTENT_LOGICAL_PX * zoom).max(1.0);
     let (x, y) = (x as f32 * zoom, y as f32 * zoom);
     let (left, top) = (viewport.x as f32, viewport.y as f32);
@@ -1159,7 +1164,6 @@ fn rect_intersects_image(x: i32, y: i32, w: u32, h: u32, image_w: u32, image_h: 
 /// [`could_possibly_be_visible`]), one whose exact placement rect clips entirely off it is
 /// dropped before its tile is built (see [`rect_intersects_image`]), and an image none of whose
 /// sprites land on it is never decoded.
-#[allow(clippy::too_many_arguments)]
 fn draw_overlay(
     image: &mut RgbaImage,
     viewport: Viewport,
@@ -1168,16 +1172,16 @@ fn draw_overlay(
     source: &dyn TilesetDataSource,
     tier: AssetTier,
     pack: ArtPack,
-    zoom: f32,
 ) {
     let (image_w, image_h) = (image.width, image.height);
+    let zoom = viewport.zoom();
 
     // Group sprite indices by image so each `.anim` is fetched, parsed and decoded once. A
     // sprite that's definitely off-image (by position alone, before any art is known) never
     // even enters this map, so its image is never fetched if nothing else needs it.
     let mut by_image: HashMap<u16, Vec<usize>> = HashMap::new();
     for (i, sprite) in sprites.iter().enumerate() {
-        if !could_possibly_be_visible(sprite.x, sprite.y, viewport, zoom) {
+        if !could_possibly_be_visible(sprite.x, sprite.y, viewport) {
             continue;
         }
         by_image.entry(sprite.image_id).or_default().push(i);
@@ -1836,12 +1840,8 @@ pub(crate) fn start_location_box(data: Option<&GameData>) -> (u32, u32) {
 /// output: each token's corners are rounded in whole-image pixels and then translated, and the
 /// token's shading depends only on positions relative to those corners, so a token cut by the
 /// viewport's edge draws exactly its share of the whole-map token.
-fn draw_planned_blocks(
-    image: &mut RgbaImage,
-    viewport: Viewport,
-    blocks: &[PlannedBlock],
-    zoom: f32,
-) {
+fn draw_planned_blocks(image: &mut RgbaImage, viewport: Viewport, blocks: &[PlannedBlock]) {
+    let zoom = viewport.zoom();
     for block in blocks {
         let box_w = block.width.min(MAX_START_LOCATION_BOX_LOGICAL_PX);
         let box_h = block.height.min(MAX_START_LOCATION_BOX_LOGICAL_PX);
@@ -3562,7 +3562,6 @@ mod tests {
             &counting,
             AssetTier::Hd2,
             ArtPack::Standard,
-            1.0,
         );
 
         let requested_ids: Vec<u16> = counting

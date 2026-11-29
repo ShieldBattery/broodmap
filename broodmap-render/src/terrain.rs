@@ -187,7 +187,6 @@ pub(crate) fn rasterize_terrain(
         // windows reach, and the compositor builds tile rows on demand.
         let native_cols = source_span(map_w * native_px, full_w, out_x.clone());
         let tile_cols = native_cols.start / native_px..native_cols.end.div_ceil(native_px);
-        let row_origin = tile_cols.start * native_px;
         let mut compositor = StripCompositor::new(megatiles, map_w, tile_cols, &dds_vr4, native_px);
         resample_linear(
             &mut compositor,
@@ -197,7 +196,6 @@ pub(crate) fn rasterize_terrain(
             full_h,
             out_x,
             out_y,
-            row_origin,
         )
     };
 
@@ -305,6 +303,10 @@ impl<'a> StripCompositor<'a> {
 }
 
 impl NativeRows for StripCompositor<'_> {
+    fn first_column(&self) -> u32 {
+        self.tile_cols.start * self.tile_px
+    }
+
     fn row(&mut self, y: u32) -> &[u8] {
         let tile_row = y / self.tile_px;
         if self.strip_row != Some(tile_row) {

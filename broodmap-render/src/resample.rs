@@ -52,15 +52,20 @@
 use std::ops::Range;
 use std::sync::OnceLock;
 
-/// A source of full-width native-resolution RGBA8 rows.
+/// A source of native-resolution RGBA8 rows.
 ///
 /// [`resample_linear`] pulls rows in strictly increasing order and never revisits one, which is
 /// what lets the implementation (see `crate::terrain::StripCompositor`) keep only the tile-row
 /// strip currently being read.
 pub(crate) trait NativeRows {
-    /// Returns native row `y` as RGBA8 bytes, starting at the native column the caller passed
-    /// [`resample_linear`] as `row_origin` and covering at least the window's [`source_span`]. A
-    /// short row is tolerated (the missing texels simply aren't sampled) but never expected.
+    /// The native column every row starts at: 0 for a source of whole rows, later for one that
+    /// only holds the columns a window of the output reads. It must be at or before the start of
+    /// the window's horizontal [`source_span`].
+    fn first_column(&self) -> u32;
+
+    /// Returns native row `y` as RGBA8 bytes, starting at [`Self::first_column`] and covering at
+    /// least the window's [`source_span`]. A short row is tolerated (the missing texels simply
+    /// aren't sampled) but never expected.
     fn row(&mut self, y: u32) -> &[u8];
 }
 
@@ -283,14 +288,13 @@ pub(crate) fn source_span(src_len: u32, dst_len: u32, dst: Range<u32>) -> Range<
 /// kernel, and returns the `out_x` x `out_y` window of the result (`0..out_w` x `0..out_h` for
 /// all of it; both ranges are clamped to the output).
 ///
-/// `rows` hands out rows starting at native column `row_origin`, which must be at or before the
-/// start of the window's horizontal [`source_span`]. A window is bit-identical to the same
-/// rectangle of the whole-image resample (see the module docs).
+/// `rows` only has to hold the native columns the window reads (see
+/// [`NativeRows::first_column`]). A window is bit-identical to the same rectangle of the
+/// whole-image resample (see the module docs).
 ///
 /// Alpha is filtered as-is (linear, unencoded). Terrain is fully opaque, so there is no
 /// premultiplication question to answer here; the sprite overlay keeps its own premultiplied
 /// per-frame path.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resample_linear(
     rows: &mut dyn NativeRows,
     native_w: u32,
@@ -299,8 +303,8 @@ pub(crate) fn resample_linear(
     out_h: u32,
     out_x: Range<u32>,
     out_y: Range<u32>,
-    row_origin: u32,
 ) -> Vec<u8> {
+    let row_origin = rows.first_column();
     let out_x = out_x.start.min(out_w)..out_x.end.min(out_w);
     let out_y = out_y.start.min(out_h)..out_y.end.min(out_h);
     let win_w = out_x.len() as u32;
@@ -406,6 +410,10 @@ mod tests {
     }
 
     impl NativeRows for Rows {
+        fn first_column(&self) -> u32 {
+            0
+        }
+
         fn row(&mut self, y: u32) -> &[u8] {
             let stride = self.width as usize * 4;
             &self.data[y as usize * stride..(y as usize + 1) * stride]
@@ -422,6 +430,10 @@ mod tests {
     }
 
     impl NativeRows for WindowRows<'_> {
+        fn first_column(&self) -> u32 {
+            self.cols.start
+        }
+
         fn row(&mut self, y: u32) -> &[u8] {
             self.requested.push(y);
             let start = (y * self.width + self.cols.start) as usize * 4;
@@ -438,16 +450,7 @@ mod tests {
         out_w: u32,
         out_h: u32,
     ) -> Vec<u8> {
-        resample_linear(
-            rows,
-            native_w,
-            native_h,
-            out_w,
-            out_h,
-            0..out_w,
-            0..out_h,
-            0,
-        )
+        resample_linear(rows, native_w, native_h, out_w, out_h, 0..out_w, 0..out_h)
     }
 
     /// A deterministic, high-frequency test image (so every tap weight matters).
@@ -508,16 +511,8 @@ mod tests {
                     cols: cols.clone(),
                     requested: Vec::new(),
                 };
-                let window = resample_linear(
-                    &mut rows,
-                    native,
-                    native,
-                    out,
-                    out,
-                    x.clone(),
-                    y.clone(),
-                    cols.start,
-                );
+                let window =
+                    resample_linear(&mut rows, native, native, out, out, x.clone(), y.clone());
                 assert_eq!(
                     window,
                     crop(&whole, out, x.clone(), y.clone()),
