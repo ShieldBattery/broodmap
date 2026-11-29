@@ -599,13 +599,21 @@ fn read_chunk_data<'a>(
                     .last()
                     .map(|c| Cow::Borrowed(&data[c.offset..c.offset + c.length])),
                 MultiChunkHandling::PartialOverwrite => {
+                    // Each chunk overwrites the start of the result, for as long as the chunk is,
+                    // so every byte ends up coming from the last chunk long enough to reach it.
+                    // Walking the chunks backwards and taking only the part that no later chunk
+                    // reaches gives the same result while writing each byte once. Applying them
+                    // in order instead copies every chunk in full, and jump chunks let a file
+                    // overlap tens of thousands of chunks that each span most of its data.
                     let max_length = chunks.iter().fold(0, |acc, c| acc.max(c.length));
-                    let mut result = vec![0; max_length];
-                    for chunk in chunks {
-                        // We have to chop the slice down to the length of this chunk first, so that
-                        // copy_from_slice doesn't panic
-                        let result = &mut result[..chunk.length];
-                        result.copy_from_slice(&data[chunk.offset..chunk.offset + chunk.length]);
+                    let mut result = Vec::with_capacity(max_length);
+                    for chunk in chunks.iter().rev() {
+                        let covered = result.len();
+                        if chunk.length > covered {
+                            result.extend_from_slice(
+                                &data[chunk.offset + covered..chunk.offset + chunk.length],
+                            );
+                        }
                     }
                     Some(Cow::Owned(result))
                 }
@@ -1433,6 +1441,36 @@ mod tests {
 
         let sections = assert_ok!(gather_chunk_map(&data, &limits));
         assert_eq!(sections[b"WHAT"].len(), limits.max_chk_chunks);
+    }
+
+    #[test]
+    fn partial_overwrite_keeps_the_last_chunk_to_reach_each_byte() {
+        let data = [
+            chunk(*b"MTXM", b"aaaaa"),
+            chunk(*b"MTXM", b"bb"),
+            chunk(*b"MTXM", b"ccccccc"),
+            chunk(*b"MTXM", b"ddd"),
+            chunk(*b"MTXM", b""),
+            chunk(*b"MTXM", b"e"),
+        ]
+        .concat();
+
+        let sections = assert_ok!(gather_chunk_map(&data, &ResourceLimits::default()));
+        assert_eq!(
+            read_chunk_data(&data, &sections, ChunkType::MTXM).as_deref(),
+            Some(&b"eddcccc"[..])
+        );
+    }
+
+    #[test]
+    fn partial_overwrite_keeps_an_earlier_longer_chunks_tail() {
+        let data = [chunk(*b"MTXM", b"aaaaa"), chunk(*b"MTXM", b"bb")].concat();
+
+        let sections = assert_ok!(gather_chunk_map(&data, &ResourceLimits::default()));
+        assert_eq!(
+            read_chunk_data(&data, &sections, ChunkType::MTXM).as_deref(),
+            Some(&b"bbaaa"[..])
+        );
     }
 
     #[test]
