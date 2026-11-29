@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -57,24 +58,54 @@ pub enum StringsChunkKind {
     Extended,
 }
 
+/// The bytes backing a [`StringsChunkData`].
+#[derive(Debug, Clone)]
+enum StringsBytes {
+    Owned(Vec<u8>),
+    /// A range of a CHK's bytes, shared with the [`crate::Chk`] it was read from. The strings
+    /// chunk is often most of a CHK (EUD maps keep their payload in it, which can be over
+    /// 100 MB), so copying it out would hold all of that in memory twice.
+    Shared {
+        chk: Arc<Vec<u8>>,
+        range: Range<usize>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct StringsChunkData {
     pub kind: StringsChunkKind,
-    data: Vec<u8>,
+    data: StringsBytes,
 }
 
 impl StringsChunkData {
     pub fn legacy(data: Vec<u8>) -> Self {
         Self {
             kind: StringsChunkKind::Legacy,
-            data,
+            data: StringsBytes::Owned(data),
         }
     }
 
     pub fn extended(data: Vec<u8>) -> Self {
         Self {
             kind: StringsChunkKind::Extended,
-            data,
+            data: StringsBytes::Owned(data),
+        }
+    }
+
+    /// Uses `range` of `chk` as the string data without copying it. Panics if `range` is out of
+    /// bounds.
+    pub(crate) fn shared(kind: StringsChunkKind, chk: Arc<Vec<u8>>, range: Range<usize>) -> Self {
+        assert!(range.start <= range.end && range.end <= chk.len());
+        Self {
+            kind,
+            data: StringsBytes::Shared { chk, range },
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match &self.data {
+            StringsBytes::Owned(data) => data,
+            StringsBytes::Shared { chk, range } => &chk[range.clone()],
         }
     }
 
@@ -88,7 +119,7 @@ impl StringsChunkData {
 
     /// Returns the length of the total data section in bytes.
     pub fn bytes_len(&self) -> usize {
-        self.data.len()
+        self.bytes().len()
     }
 
     /// Returns the bytes for a particular string at `offset`, reading all bytes until a null byte
@@ -98,7 +129,7 @@ impl StringsChunkData {
     /// This does not check the bounds of the data section, and will panic if `offset` exceeds the
     /// bounds.
     pub fn read_str_bytes(&self, offset: usize) -> &[u8] {
-        let data = &self.data[offset..];
+        let data = &self.bytes()[offset..];
         data.split(|b| *b == 0).next().unwrap_or(data)
     }
 
@@ -109,7 +140,7 @@ impl StringsChunkData {
     pub fn get_dim(&self, index: usize) -> Option<usize> {
         let dim_size = self.dim_size();
         let offset = index.checked_mul(dim_size)?;
-        let bytes = self.data.get(offset..offset.checked_add(dim_size)?)?;
+        let bytes = self.bytes().get(offset..offset.checked_add(dim_size)?)?;
         match self.kind {
             StringsChunkKind::Legacy => {
                 Some(u16::from_le_bytes(bytes.try_into().unwrap()) as usize)
@@ -126,11 +157,11 @@ impl StringsChunkData {
         match self.kind {
             StringsChunkKind::Legacy => {
                 let offset = index * 2;
-                u16::from_le_bytes(self.data[offset..offset + 2].try_into().unwrap()) as usize
+                u16::from_le_bytes(self.bytes()[offset..offset + 2].try_into().unwrap()) as usize
             }
             StringsChunkKind::Extended => {
                 let offset = index * 4;
-                u32::from_le_bytes(self.data[offset..offset + 4].try_into().unwrap()) as usize
+                u32::from_le_bytes(self.bytes()[offset..offset + 4].try_into().unwrap()) as usize
             }
         }
     }
@@ -155,7 +186,10 @@ impl RawStringsChunk {
             (Some(legacy_bytes), None) => StringsChunkData::legacy(legacy_bytes.into_owned()),
             (None, None) => return Err(StringsChunkError::NoStringsChunk),
         };
+        Self::from_data(data)
+    }
 
+    pub(crate) fn from_data(data: StringsChunkData) -> Result<RawStringsChunk, StringsChunkError> {
         let dim_size = data.dim_size();
         let max_len = data
             .get_dim(0)
@@ -198,9 +232,19 @@ impl RawStringsChunk {
             .collect::<Vec<_>>();
         offsets.sort_unstable_by(|a, b| b.cmp(a));
 
-        let data = &self.data.data;
-        let mut scan_pos = data.len();
-        let mut next_terminator = data.len();
+        let data = self.data.bytes();
+        let Some(&furthest) = offsets.first() else {
+            return Vec::new();
+        };
+        // Start at the end of the furthest string instead of the end of the data. Every other
+        // string starts before that one, and what follows the strings can be far larger than
+        // they are: an EUD map's `STRx` chunk is a few KB of strings and 100+ MB of payload.
+        let furthest_end = data[furthest..]
+            .iter()
+            .position(|b| *b == 0)
+            .map_or(data.len(), |len| furthest + len);
+        let mut scan_pos = furthest_end;
+        let mut next_terminator = furthest_end;
         let mut result = Vec::with_capacity(offsets.len());
         for offset in offsets {
             while scan_pos > offset {
@@ -423,5 +467,21 @@ mod tests {
             result,
             [b"xyz".as_slice(), b"bc".as_slice(), b"abc".as_slice()]
         );
+    }
+
+    #[test]
+    fn batched_raw_string_reads_stop_at_the_end_of_the_furthest_string() {
+        let mut data = vec![0; 6];
+        data[2..4].copy_from_slice(&6u16.to_le_bytes());
+        data[4..6].copy_from_slice(&9u16.to_le_bytes());
+        data.extend_from_slice(b"ab\0cd\0payload\0that no string points into");
+        let strings = RawStringsChunk {
+            data: StringsChunkData::legacy(data),
+            max_len: 3,
+        };
+
+        let result = strings.raw_bytes_for_ids([StringId(1), StringId(2)]);
+        assert_eq!(result, [b"cd".as_slice(), b"ab".as_slice()]);
+        assert!(strings.raw_bytes_for_ids([]).is_empty());
     }
 }

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use crate::chk::briefing::{
@@ -26,7 +27,8 @@ use crate::chk::scenario_props::{
 };
 use crate::chk::sprites::{Sprite, SpriteError, read_sprites};
 use crate::chk::strings::{
-    ChkDecode, RawStringsChunk, StringEncoding, StringsChunk, StringsChunkError, UsedChkStrings,
+    ChkDecode, RawStringsChunk, StringEncoding, StringsChunk, StringsChunkData, StringsChunkError,
+    StringsChunkKind, UsedChkStrings,
 };
 use crate::chk::terrain::{TerrainError, TerrainTileIds, read_terrain};
 use crate::chk::tileset::{Tileset, TilesetError, read_tileset};
@@ -84,7 +86,8 @@ pub type ChunkMap = HashMap<ChunkTag, SmallVec<[ChkChunk; 1]>>;
 
 #[derive(Debug)]
 pub struct Chk {
-    data: Vec<u8>,
+    /// Shared with `raw_strings`, which reads the strings chunk out of it in place.
+    data: Arc<Vec<u8>>,
     desired_encoding: Option<StringEncoding>,
     chunks: ChunkMap,
 
@@ -135,17 +138,19 @@ impl Chk {
     ) -> Result<Self, ChkError> {
         ensure_within(Resource::ChkBytes, data.len(), limits.max_chk_bytes)?;
         let chunks = gather_chunk_map(&data, limits)?;
+        let data = Arc::new(data);
 
         let format_version = read_format_version(
             &read_chunk_data(&data, &chunks, ChunkType::VER)
                 .ok_or(ChkError::MissingRequiredChunk(ChunkType::VER))?,
         )
         .map_err(ChkError::InvalidFormatVersion)?;
-        let raw_strings = RawStringsChunk::from_bytes(
-            read_chunk_data(&data, &chunks, ChunkType::STR),
-            read_chunk_data(&data, &chunks, ChunkType::STRx),
-        )
-        .map_err(ChkError::InvalidStringsChunk)?;
+        // `STRx` replaces `STR ` when a map has both.
+        let raw_strings = read_strings_data(&data, &chunks, StringsChunkKind::Extended)
+            .or_else(|| read_strings_data(&data, &chunks, StringsChunkKind::Legacy))
+            .ok_or(StringsChunkError::NoStringsChunk)
+            .and_then(RawStringsChunk::from_data)
+            .map_err(ChkError::InvalidStringsChunk)?;
         let dimensions = read_dimensions(
             &read_chunk_data(&data, &chunks, ChunkType::DIM)
                 .ok_or(ChkError::MissingRequiredChunk(ChunkType::DIM))?,
@@ -546,6 +551,43 @@ fn preflight_merged_chunk_sizes(
     }
 
     Ok(())
+}
+
+/// Returns where the data for `chunk_type` sits in the CHK, if it can be read in place rather than
+/// having to be merged from several chunks.
+fn chunk_data_in_place(chunk_map: &ChunkMap, chunk_type: ChunkType) -> Option<Range<usize>> {
+    let chunks = chunk_map.get::<ChunkTag>(&chunk_type.into())?;
+    let chunk = match chunks.as_slice() {
+        [chunk] => chunk,
+        [.., last] if chunk_type.multi_chunk_handling() == MultiChunkHandling::FullOverwrite => {
+            last
+        }
+        _ => return None,
+    };
+    Some(chunk.offset..chunk.offset + chunk.length)
+}
+
+/// Reads the strings chunk of the given kind. A strings chunk can be nearly the whole CHK, so
+/// this shares `data` with the result instead of copying the chunk out of it whenever the chunk
+/// doesn't need merging.
+fn read_strings_data(
+    data: &Arc<Vec<u8>>,
+    chunk_map: &ChunkMap,
+    kind: StringsChunkKind,
+) -> Option<StringsChunkData> {
+    let chunk_type = match kind {
+        StringsChunkKind::Legacy => ChunkType::STR,
+        StringsChunkKind::Extended => ChunkType::STRx,
+    };
+    if let Some(range) = chunk_data_in_place(chunk_map, chunk_type) {
+        return Some(StringsChunkData::shared(kind, data.clone(), range));
+    }
+
+    let merged = read_chunk_data(data, chunk_map, chunk_type)?.into_owned();
+    Some(match kind {
+        StringsChunkKind::Legacy => StringsChunkData::legacy(merged),
+        StringsChunkKind::Extended => StringsChunkData::extended(merged),
+    })
 }
 
 fn read_chunk_data<'a>(
@@ -1345,6 +1387,26 @@ mod tests {
             read_chunk_data(&data, &chunks, ChunkType::UNIT).as_deref(),
             Some(&b"abcdef"[..])
         );
+    }
+
+    /// Whether the strings chunk is read out of the CHK's own bytes instead of a copy of them.
+    fn strings_are_read_in_place(chk: &Chk) -> bool {
+        let strings = chk.raw_strings.data.read_str_bytes(0);
+        chk.data().as_ptr_range().contains(&strings.as_ptr())
+    }
+
+    #[test]
+    fn single_strings_chunk_is_read_in_place() {
+        let chk = assert_ok!(Chk::from_bytes(minimal_chk_with_extra(&[]), None));
+        assert!(strings_are_read_in_place(&chk));
+    }
+
+    #[test]
+    fn merged_strings_chunks_are_still_merged() {
+        let data = minimal_chk_with_extra(&chunk(*b"STR ", &[9, 0, 4, 0, b'a', 0]));
+        let chk = assert_ok!(Chk::from_bytes(data, None));
+        assert!(!strings_are_read_in_place(&chk));
+        assert_eq!(chk.raw_strings.data.read_str_bytes(4), b"a");
     }
 
     /// Builds the minimal set of chunks required for [`Chk::from_bytes`] to succeed (`VER `,
