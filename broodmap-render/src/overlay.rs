@@ -4501,4 +4501,117 @@ mod tests {
         let image = execute_plan(&plan, &world.source).unwrap();
         assert_eq!((image.width, image.height), (0, 0));
     }
+
+    /// The position-only cull ([`could_possibly_be_visible`]) is what a region render's exactness
+    /// rests on for sprites: a frame reaching further than
+    /// [`MAX_PLAUSIBLE_SPRITE_HALF_EXTENT_LOGICAL_PX`] from its drawable's position would be drawn
+    /// by a whole-map render but skipped by a region that far away. This walks every frame of
+    /// every image of a real install, in each tier and art pack, placed exactly as
+    /// [`draw_overlay`] places it, and checks that none comes close: measured in November 2026,
+    /// the furthest is 151.5 logical px (Cartooned image 555), 128 for SD art and 141.5 for
+    /// Remastered, against a margin of 512.
+    ///
+    /// Gated on `BROODMAP_TEST_SCR_DIR` like `tests/real_assets.rs`; run with:
+    /// `BROODMAP_TEST_SCR_DIR='C:\Program Files (x86)\StarCraft' cargo test --release -p broodmap-render --features casc cull_margin_covers -- --nocapture`
+    #[cfg(feature = "casc")]
+    #[test]
+    fn cull_margin_covers_every_real_frame() {
+        let Some(dir) = std::env::var_os("BROODMAP_TEST_SCR_DIR") else {
+            eprintln!("skipping: BROODMAP_TEST_SCR_DIR not set");
+            return;
+        };
+        let source = crate::source::CascSource::open(dir)
+            .expect("BROODMAP_TEST_SCR_DIR should be a valid SC:R install");
+        let data = GameData::load(&source).unwrap();
+
+        for (tier, pack) in [
+            (AssetTier::Sd, ArtPack::Standard),
+            (AssetTier::Hd2, ArtPack::Standard),
+            (AssetTier::Hd, ArtPack::Standard),
+            (AssetTier::Hd2, ArtPack::Carbot),
+            (AssetTier::Hd, ArtPack::Carbot),
+        ] {
+            // The tier's native resolution, where a frame's reach is known to the texel.
+            let zoom = tier.tile_px() as f32 / LOGICAL_PX_PER_TILE;
+            let sd_bundle_bytes =
+                (tier == AssetTier::Sd).then(|| source.read(&AssetRequest::MainSdAnim).unwrap());
+            let sd_bundle = sd_bundle_bytes
+                .as_ref()
+                .map(|bytes| MainSdAnim::parse(bytes.as_ref()).unwrap());
+
+            let mut images = 0;
+            let mut furthest = (0.0f32, 0u16);
+            // `images.dat` has 999 rows; not every image has art in every tier and pack.
+            for image_id in 0..999u16 {
+                let per_image_bytes;
+                let anim = if let Some(bundle) = sd_bundle.as_ref() {
+                    let Ok(anim) = bundle.entry(image_id) else {
+                        continue;
+                    };
+                    anim
+                } else {
+                    let Ok(bytes) = source.read(&anim_request(image_id, tier, pack)) else {
+                        continue;
+                    };
+                    per_image_bytes = bytes;
+                    let Ok(anim) = Anim::parse(per_image_bytes.as_ref()) else {
+                        continue;
+                    };
+                    anim
+                };
+                images += 1;
+
+                let canvas = if tier == AssetTier::Sd {
+                    let paths: HashMap<u16, &str> = data
+                        .grp_path(image_id)
+                        .map(|path| (image_id, path))
+                        .into_iter()
+                        .collect();
+                    sd_grp_canvas(&paths, &source, image_id).unwrap_or(anim.canvas_size())
+                } else {
+                    anim.canvas_size()
+                };
+                let texel_scale = (anim.scale() as f32).max(1.0);
+
+                for frame_index in 0..anim.frame_count() {
+                    let Some(frame) = anim.frame(frame_index).copied() else {
+                        continue;
+                    };
+                    let Some((_, _, rect_w, rect_h)) = anim.frame_texel_rect(frame_index) else {
+                        continue;
+                    };
+                    let canvas_w = effective_canvas(canvas.0, frame.offset_x, frame.width);
+                    let canvas_h = effective_canvas(canvas.1, frame.offset_y, frame.height);
+                    let (tile_w, tile_h) = tile_output_dims(rect_w, rect_h, zoom, texel_scale);
+                    // Placed at the origin, so the tile's edges are its reach from the position.
+                    let top = frame_origin(0, frame.offset_y as i32, canvas_h, zoom);
+                    for flip in [false, true] {
+                        let left =
+                            frame_origin(0, frame_offset_x(&frame, canvas_w, flip), canvas_w, zoom);
+                        let reach = [-left, left + tile_w as i32, -top, top + tile_h as i32]
+                            .into_iter()
+                            .max()
+                            .unwrap() as f32
+                            / zoom;
+                        if reach > furthest.0 {
+                            furthest = (reach, image_id);
+                        }
+                    }
+                }
+            }
+
+            eprintln!(
+                "{tier:?} {pack:?}: {images} images, furthest reach {} logical px (image {})",
+                furthest.0, furthest.1
+            );
+            assert!(images > 800, "{tier:?} {pack:?}: only {images} images read");
+            assert!(
+                furthest.0 <= MAX_PLAUSIBLE_SPRITE_HALF_EXTENT_LOGICAL_PX / 2.0,
+                "{tier:?} {pack:?}: image {} reaches {} logical px from its position, too close \
+                 to the cull margin",
+                furthest.1,
+                furthest.0
+            );
+        }
+    }
 }
