@@ -109,7 +109,7 @@ dependencies = [
 [[package]]
 name = "broodcasc"
 version = "0.1.0"
-source = "git+https://github.com/ShieldBattery/broodcasc?rev=ea3556da602dca09f3b88517296ccb3772524098#ea3556da602dca09f3b88517296ccb3772524098"
+source = "git+https://github.com/ShieldBattery/broodcasc?rev=f5e05c57362bdab744e6eaac2933d90653031220#f5e05c57362bdab744e6eaac2933d90653031220"
 dependencies = [
  "md-5",
  "miniz_oxide 0.9.1",

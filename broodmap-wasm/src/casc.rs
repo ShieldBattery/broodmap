@@ -127,13 +127,14 @@ impl CascStorage {
         })
     }
 
-    /// The install's game version from its build info (e.g. `"1.23.10.13515"`), if recorded.
-    /// Useful in cache keys for rendered images, since a game patch can change the assets.
+    /// The game version of the build this storage opened, from the install's build info (e.g.
+    /// `"1.23.10.13515"`), if recorded. Useful in cache keys for rendered images, since a game
+    /// patch can change the assets.
     #[wasm_bindgen(getter)]
     pub fn version(&self) -> Option<String> {
         self.storage
             .build_info()
-            .active_record()
+            .default_record()
             .and_then(|r| r.version())
             .map(str::to_owned)
     }

@@ -102,3 +102,37 @@ test('renders from a SC:R install through CascStorage', async t => {
   assert.equal(storage.cachedBytes, cached, 'a second render of the same map reads only from the cache')
   storage.free()
 })
+
+test('CascStorage reports the version of the build it opened when none is marked active', t => {
+  const installDir = process.env.BROODMAP_TEST_SCR_DIR
+  if (!installDir) {
+    t.skip('BROODMAP_TEST_SCR_DIR not set')
+    return
+  }
+  const files = nodeCascFiles(installDir)
+  const installed = new esm.CascStorage(files)
+  const version = installed.version
+  assert.match(version, /^\d+\.\d+/)
+  installed.free()
+
+  // The install's build info cut down to the build it launches, with that marked inactive.
+  const [header, ...rows] = readFileSync(path.join(installDir, '.build.info'), 'utf8')
+    .split(/\r?\n/)
+    .filter(line => line)
+  const activeColumn = header.split('|').findIndex(column => column.startsWith('Active!'))
+  const records = rows.map(row => row.split('|'))
+  const record = records.find(fields => fields[activeColumn] === '1') ?? records[0]
+  record[activeColumn] = '0'
+  const buildInfo = Buffer.from(`${header}\n${record.join('|')}\n`)
+
+  const storage = new esm.CascStorage({
+    ...files,
+    open: p => (p === '.build.info' ? buildInfo : files.open(p)),
+    size: handle => (handle === buildInfo ? buildInfo.length : files.size(handle)),
+    read: (handle, buffer, position) =>
+      handle === buildInfo ? buildInfo.copy(buffer, 0, position) : files.read(handle, buffer, position),
+    close: handle => handle === buildInfo || files.close(handle),
+  })
+  assert.equal(storage.version, version)
+  storage.free()
+})
