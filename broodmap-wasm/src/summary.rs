@@ -1,11 +1,13 @@
 //! A map's scenario facts (name, size, slots, forces, triggers) without rendering anything, for
 //! listing and filtering map files cheaply. Needs no game assets.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 use broodmap::chk::Chk;
-use broodmap::chk::placed_units::START_LOCATION_ID;
+use broodmap::chk::placed_units::{PlacedUnit, START_LOCATION_ID};
 use broodmap::chk::strings::{LegacyCodePage, StringEncoding};
 
 use crate::parse_map;
@@ -33,6 +35,7 @@ export interface MapSummary {
     placedUnits: number;
     playerUnits: number;
     startLocations: number;
+    playerStartLocations: MapStartLocationSummary[];
 }
 
 export interface MapSlotSummary {
@@ -43,6 +46,12 @@ export interface MapSlotSummary {
 
 export interface MapForceSummary {
     name: string | null;
+}
+
+export interface MapStartLocationSummary {
+    slot: number;
+    x: number;
+    y: number;
 }
 
 /** Overrides of broodmap's default resource limits, passed as JSON when parsing a map. */
@@ -89,6 +98,9 @@ pub(crate) struct MapSummary {
     player_units: usize,
     /// The number of start locations placed.
     start_locations: usize,
+    /// Where each of the 8 player slots starts, in slot order. Slots without a start location are
+    /// left out.
+    player_start_locations: Vec<StartLocationSummary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +119,30 @@ struct SlotSummary {
 #[serde(rename_all = "camelCase")]
 struct ForceSummary {
     name: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartLocationSummary {
+    /// The player slot (0-7) the start location was placed for.
+    slot: u8,
+    /// The center of the start location, in pixels from the map's left edge.
+    x: u16,
+    /// The center of the start location, in pixels from the map's top edge.
+    y: u16,
+}
+
+/// Returns the start location of each player slot that has one, in slot order. When a slot has
+/// several, BW uses the last one placed.
+fn player_start_locations(units: &[PlacedUnit]) -> Vec<StartLocationSummary> {
+    let mut by_slot = BTreeMap::new();
+    for unit in units.iter().filter(|u| u.unit_id == START_LOCATION_ID) {
+        if let Some(slot) = unit.owner.filter(|&o| usize::from(o) < PLAYER_SLOTS) {
+            let (x, y) = (unit.x, unit.y);
+            by_slot.insert(slot, StartLocationSummary { slot, x, y });
+        }
+    }
+    by_slot.into_values().collect()
 }
 
 fn string_encoding_name(encoding: StringEncoding) -> &'static str {
@@ -149,7 +185,8 @@ pub(crate) fn summarize(chk: &Chk) -> Result<MapSummary, String> {
     let mut placed_units = 0;
     let mut player_units = 0;
     let mut start_locations = 0;
-    for unit in chk.placed_units().map(|u| u.as_slice()).unwrap_or(&[]) {
+    let units = chk.placed_units().map(|u| u.as_slice()).unwrap_or(&[]);
+    for unit in units {
         if unit.unit_id == START_LOCATION_ID {
             start_locations += 1;
             continue;
@@ -175,6 +212,7 @@ pub(crate) fn summarize(chk: &Chk) -> Result<MapSummary, String> {
         placed_units,
         player_units,
         start_locations,
+        player_start_locations: player_start_locations(units),
     })
 }
 
@@ -194,6 +232,8 @@ pub fn summarize_map_json(map_bytes: &[u8], options: Option<String>) -> Result<S
 
 #[cfg(test)]
 mod tests {
+    use broodmap::chk::placed_units::UnitState;
+
     use super::*;
 
     const LT: &[u8] = include_bytes!("../../broodmap/assets/lt.scm");
@@ -214,6 +254,62 @@ mod tests {
         assert_eq!(summary.trigger_count, 3);
         assert!(!summary.trigger_action_kinds.contains(&"NoAction"));
         assert!(summary.players.iter().filter(|p| p.controller == 6).count() >= 2);
+    }
+
+    fn start_location(owner: Option<u8>, x: u16, y: u16) -> PlacedUnit {
+        PlacedUnit {
+            instance_id: 0.into(),
+            x,
+            y,
+            unit_id: START_LOCATION_ID,
+            owner,
+            hp_percent: None,
+            shield_percent: None,
+            energy_percent: None,
+            resource_amount: None,
+            hangar_count: None,
+            state: UnitState::empty(),
+            linked_id: None,
+        }
+    }
+
+    #[test]
+    fn lists_the_start_locations_of_player_slots() {
+        let summary = summary(LT).unwrap();
+        let slots = summary.player_start_locations.iter().map(|s| s.slot);
+        assert_eq!(slots.collect::<Vec<_>>(), [0, 1, 2, 3]);
+        for start in &summary.player_start_locations {
+            assert!((1..128 * 32).contains(&start.x) && (1..128 * 32).contains(&start.y));
+        }
+    }
+
+    #[test]
+    fn a_slots_last_start_location_counts() {
+        let mut command_center = start_location(Some(2), 1, 1);
+        command_center.unit_id = 106;
+        let units = [
+            start_location(Some(7), 700, 710),
+            start_location(Some(0), 10, 20),
+            command_center,
+            start_location(Some(11), 1100, 1110),
+            start_location(None, 5, 5),
+            start_location(Some(0), 30, 40),
+        ];
+        assert_eq!(
+            player_start_locations(&units),
+            [
+                StartLocationSummary {
+                    slot: 0,
+                    x: 30,
+                    y: 40
+                },
+                StartLocationSummary {
+                    slot: 7,
+                    x: 700,
+                    y: 710
+                },
+            ]
+        );
     }
 
     #[test]
@@ -249,6 +345,7 @@ mod tests {
             "\"triggerActionKinds\"",
             "\"playerUnits\"",
             "\"startLocations\"",
+            "\"playerStartLocations\"",
             "\"controller\"",
         ] {
             assert!(json.contains(key), "{key} in {json}");
