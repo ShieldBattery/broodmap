@@ -24,6 +24,7 @@ types are in the package's TypeScript declarations):
 | `usesEud` | Whether triggers read or write memory outside the death table. |
 | `triggerActionKinds`, `triggerCount` | The distinct trigger action kinds used (names such as `CreateUnit`, sorted; empty `NoAction` slots don't count), and how many triggers there are. |
 | `placedUnits`, `playerUnits`, `startLocations` | Placed units (and those owned by one of the 8 player slots), not counting start locations, and the number of start locations. |
+| `playerStartLocations` | Where each of the 8 player slots starts, in slot order: `slot`, and the center's `x` and `y` in pixels. When a slot has several start locations the last one placed counts, as in the game. Slots without one, and start locations of other owners, are left out. |
 
 It throws if the file isn't a readable map within those limits, or lacks the name, player or
 force sections. A `MapRenderer` gives the same JSON from `summaryJson()`, so a map that's also

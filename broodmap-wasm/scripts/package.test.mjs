@@ -46,6 +46,10 @@ test('summarizes a map', () => {
   assert.equal(summary.players.length, 8)
   assert.equal(summary.forces.length, 4)
   assert.equal(summary.startLocations, 4)
+  assert.deepEqual(
+    summary.playerStartLocations.map(start => start.slot),
+    [0, 1, 2, 3],
+  )
   assert.equal(summary.usesEud, false)
   assert.equal(summary.triggerCount, 3)
   assert.ok(!summary.triggerActionKinds.includes('NoAction'))
