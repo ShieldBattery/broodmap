@@ -35,6 +35,7 @@ broodmap/               Core library
   src/
     lib.rs              Public API entry point (extract_chk_from_map)
     mpq.rs              MPQ archive parsing
+    compare.rs          What changed between two versions of a map (compare_maps)
     chk/
       mod.rs            CHK file parsing, Chk struct, lazy field accessors
       parser.rs         ChkParser: push parser that streams a CHK, keeping only indexed chunks

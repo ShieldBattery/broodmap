@@ -33,6 +33,22 @@ WebAssembly memory grows to fit the largest map parsed and never shrinks, so sum
 of maps (especially with raised limits) keeps that much memory for the life of the module. Scan
 from a worker that can be terminated afterwards to give it back.
 
+## Comparing two versions of a map
+
+`compareMapsJson(before, after, options?)` tells what changed between two versions of a map file, for
+example to follow a map while it's edited. `options` is the same `MapLimitOptions` JSON. Only what the
+game reads counts: files an editor wrote differently, with chunks in another order or strings
+renumbered, compare as the same, and so do maps that differ only in their name, description or other
+editor data. It returns `MapComparison` JSON:
+
+| Field | Meaning |
+| ----- | ------- |
+| `removedUnits`, `addedUnits` | The placed units only the first or only the second version has, without start locations. A moved or changed unit is in both, as it was and as it is. |
+| `otherChanges` | Which other parts differ: `terrain`, `startLocations`, `sprites`, `fog`, `players`, `forces`, `triggers`, `locations`, `rules`, `version` or `eudData` (the raw strings of a map with EUD triggers, which those triggers can read). |
+
+It throws if either file isn't a readable map within those limits. The contents of sound files aren't
+compared.
+
 ## Render options
 
 `MapRenderer`'s `requiredAssets`, `requiredGraphics`, `loadAssets`, `renderRgba`, `renderPng` and

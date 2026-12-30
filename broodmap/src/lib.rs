@@ -1,4 +1,5 @@
 pub mod chk;
+pub mod compare;
 pub mod limits;
 pub mod mpq;
 

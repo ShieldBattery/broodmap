@@ -51,10 +51,12 @@
 
 mod analysis;
 mod casc;
+mod compare;
 mod summary;
 
 pub use analysis::{AreaSnapshot, BaseTopologyJob, RegionSnapshot, TerrainAnalysis};
 pub use casc::CascStorage;
+pub use compare::compare_maps_json;
 pub use summary::summarize_map_json;
 
 use std::collections::HashMap;

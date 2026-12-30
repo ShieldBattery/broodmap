@@ -60,6 +60,16 @@ test('MapRenderer summarizes the map it parsed', () => {
   }
 })
 
+test('compares two versions of a map', () => {
+  const same = JSON.parse(esm.compareMapsJson(lt, lt))
+  assert.deepEqual(same, { removedUnits: [], addedUnits: [], otherChanges: [] })
+  const smallest = readFileSync(path.join(packageDir, '../broodmap/assets/smallest.scm'))
+  const different = JSON.parse(esm.compareMapsJson(lt, smallest))
+  assert.ok(different.removedUnits.length > 0)
+  assert.ok(different.otherChanges.includes('terrain'))
+  assert.throws(() => esm.compareMapsJson(lt, new Uint8Array([1, 2, 3])))
+})
+
 test('takes resource limits as options', () => {
   assert.equal(JSON.parse(esm.summarizeMapJson(lt, '{"maxChkBytes":268435456}')).width, 128)
   assert.throws(() => esm.summarizeMapJson(lt, '{"maxChkBytes":16}'))

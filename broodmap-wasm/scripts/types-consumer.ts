@@ -3,11 +3,15 @@
 import init, {
   CascStorage,
   MapRenderer,
+  compareMapsJson,
   initSync,
   summarizeMapJson,
   type CascFiles,
   type CascStorageOptions,
+  type ComparedUnit,
+  type MapComparison,
   type MapLimitOptions,
+  type MapPart,
   type MapRegion,
   type MapRenderOptions,
   type MapSummary,
@@ -25,6 +29,11 @@ export async function summarize(mapBytes: Uint8Array, limits: MapLimitOptions): 
   } finally {
     map.free()
   }
+}
+
+export function changesBetween(before: Uint8Array, after: Uint8Array): [ComparedUnit[], MapPart[]] {
+  const comparison: MapComparison = JSON.parse(compareMapsJson(before, after))
+  return [[...comparison.removedUnits, ...comparison.addedUnits], comparison.otherChanges]
 }
 
 export function renderFromInstall(files: CascFiles, mapBytes: Uint8Array): Uint8Array {
